@@ -1,7 +1,9 @@
 import json
+import os
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 import file_sieve as fs
 
@@ -553,6 +555,31 @@ class TestNameLookalikes(SieveCase):
         self.assertTrue(r.name_lookalikes[0].identical)
         r2 = fs.scan_root(self.root, find_name_lookalikes=False)
         self.assertEqual(r2.name_lookalikes, [])
+
+
+class TestOpenPath(SieveCase):
+    def test_missing_path_returns_false_without_launching(self):
+        missing = self.root / "gone.txt"
+        with mock.patch.object(os, "startfile", create=True) as starter:
+            self.assertFalse(fs.open_path(missing))
+            self.assertFalse(fs.open_path(missing, reveal=True))
+            starter.assert_not_called()
+
+    @unittest.skipUnless(os.name == "nt", "os.startfile is Windows-only")
+    def test_open_uses_shell_association(self):
+        f = self.write("notes.txt", b"hello")
+        with mock.patch.object(os, "startfile", create=True) as starter:
+            self.assertTrue(fs.open_path(f))
+            starter.assert_called_once_with(str(f))
+
+    @unittest.skipUnless(os.name == "nt", "Explorer /select is Windows-only")
+    def test_reveal_uses_explorer_select(self):
+        f = self.write("suspect.exe", b"MZ")
+        with mock.patch("subprocess.Popen") as popen:
+            self.assertTrue(fs.open_path(f, reveal=True))
+            args = popen.call_args[0][0]
+            self.assertEqual(args[0], "explorer")
+            self.assertTrue(args[1].startswith("/select,"))
 
 
 class TestDelete(SieveCase):

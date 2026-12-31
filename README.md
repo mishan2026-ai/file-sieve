@@ -33,9 +33,16 @@ or double-click `run.bat`. Python 3.10+ on Windows/macOS/Linux.
    - *Preview only (dry run)* — **on by default**: Delete/Apply only log
      what *would* happen. Untick to really act.
 3. **Duplicates tab** — groups of identical files; the keeper copy is marked
-   `★ KEEP 🔒`, other copies are ticked by default. Double-click a row to
-   tick/untick it, then **Delete selected…** (goes to the Recycle Bin on
-   Windows, so it's undoable).
+   `★ KEEP 🔒`, other copies are ticked by default. Click the **✓ column**
+   (or press Space) to tick/untick a copy, then **Delete selected…** (goes
+   to the Recycle Bin on Windows, so it's undoable).
+
+   **Double-click any found file** — in Duplicates, Name look-alikes,
+   Organize, Protected, and Empty-folders tabs — **opens it in its
+   associated application**, exactly like double-clicking in Explorer
+   (empty-tree rows open the folder). The one deliberate exception is the
+   Threats tab: double-click there *reveals the suspect in Explorer*
+   instead of executing it.
 4. **Organize by type tab** — the full move plan (`from → to`) before
    anything moves. **Apply plan…** moves files (never overwriting —
    collisions become `name (1).ext`), and **Undo last organize** puts

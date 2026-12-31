@@ -1884,6 +1884,52 @@ def _recycle_windows(paths: list[str]) -> bool:
 
 
 # --------------------------------------------------------------------------
+# Opening files with their associated application (like Explorer)
+# --------------------------------------------------------------------------
+
+def reveal_in_explorer(path: str | Path) -> bool:
+    """Select `path` in the file manager (Explorer's /select on Windows)."""
+    p = Path(path)
+    try:
+        if os.name == "nt":
+            import subprocess
+            subprocess.Popen(["explorer", f"/select,{p}"])
+        elif sys.platform == "darwin":
+            import subprocess
+            subprocess.Popen(["open", str(p.parent)])
+        else:
+            import subprocess
+            subprocess.Popen(["xdg-open", str(p.parent)])
+        return True
+    except OSError:
+        return False
+
+
+def open_path(path: str | Path, reveal: bool = False) -> bool:
+    """Open a file/folder in its associated application (os.startfile on
+    Windows — the same shell association Explorer double-click uses), or
+    merely reveal it in the file manager when reveal=True. False when the
+    path no longer exists or no association could be launched."""
+    p = Path(path)
+    if not p.exists():
+        return False
+    if reveal:
+        return reveal_in_explorer(p)
+    try:
+        if os.name == "nt":
+            os.startfile(str(p))  # type: ignore[attr-defined]
+        elif sys.platform == "darwin":
+            import subprocess
+            subprocess.Popen(["open", str(p)])
+        else:
+            import subprocess
+            subprocess.Popen(["xdg-open", str(p)])
+        return True
+    except OSError:
+        return False
+
+
+# --------------------------------------------------------------------------
 # CLI
 # --------------------------------------------------------------------------
 
@@ -2109,6 +2155,9 @@ class FileSieveApp:
         self.selected_empty: set[str] = set()
         self.threat_result: SystemScanResult | None = None
         self._item_threat: dict[str, ThreatFinding] = {}
+        self._item_name: dict[str, FileInfo] = {}
+        self._item_org: dict[str, PlanEntry] = {}
+        self._item_protected: dict[str, Path] = {}
         self.keeper_paths: set[str] = set()
         self.last_manifest: Path | None = None
         self._item_file: dict[str, FileInfo] = {}
@@ -2354,7 +2403,9 @@ class FileSieveApp:
             [("sel", "✓", 38), ("name", "File", 300), ("folder", "Folder", 360),
              ("size", "Size", 95), ("modified", "Modified", 150), ("status", "Status", 150)],
             height=14)
-        self.tree_dupes.bind("<Double-1>", self._toggle_dupe_row)
+        self.tree_dupes.bind("<Double-1>", self._open_dupe_row)
+        self.tree_dupes.bind("<ButtonRelease-1>", self._toggle_dupe_row)
+        self.tree_dupes.bind("<space>", lambda _e: self._toggle_dupe_row())
 
         # --- Name look-alikes tab
         tab_names = ttk.Frame(self.notebook, style="Surface.TFrame", padding=10)
@@ -2371,6 +2422,7 @@ class FileSieveApp:
         self.tree_names = self._make_tree(tab_names,
             [("name", "File", 280), ("folder", "Folder", 400), ("size", "Size", 95),
              ("sha256", "SHA-256 (first 12)", 150), ("status", "Verdict", 300)], height=14)
+        self.tree_names.bind("<Double-1>", self._open_name_row)
 
         # --- Organize tab
         tab_org = ttk.Frame(self.notebook, style="Surface.TFrame", padding=10)
@@ -2388,6 +2440,7 @@ class FileSieveApp:
         self.tree_org = self._make_tree(tab_org,
             [("cat", "Folder", 130), ("name", "File", 300), ("dest", "Destination", 430),
              ("status", "Status", 220)], height=14)
+        self.tree_org.bind("<Double-1>", self._open_org_row)
 
         # --- Empty folder trees tab
         tab_empty = ttk.Frame(self.notebook, style="Surface.TFrame", padding=10)
@@ -2404,7 +2457,9 @@ class FileSieveApp:
         self.tree_empty = self._make_tree(tab_empty,
             [("sel", "✓", 38), ("name", "Empty tree (top folder)", 320), ("folder", "Parent folder", 380),
              ("count", "Folders", 90), ("status", "Status", 240)], height=14)
-        self.tree_empty.bind("<Double-1>", self._toggle_empty_row)
+        self.tree_empty.bind("<Double-1>", self._open_empty_row)
+        self.tree_empty.bind("<ButtonRelease-1>", self._toggle_empty_row)
+        self.tree_empty.bind("<space>", lambda _e: self._toggle_empty_row())
 
         # --- Threats tab (fake system files)
         tab_threats = ttk.Frame(self.notebook, style="Surface.TFrame", padding=10)
@@ -2438,6 +2493,7 @@ class FileSieveApp:
              ("comparison", "Comparison vs genuine system copy", 340),
              ("signature", "Signature", 250)], height=10)
         self.tree_threats.bind("<<TreeSelect>>", lambda _e: self._show_threat_details())
+        self.tree_threats.bind("<Double-1>", self._reveal_threat_row)
         self.txt_threat_details = tk.Text(tab_threats, wrap="word", relief="flat", borderwidth=0,
                                           font=("Consolas", 10), padx=10, pady=8, height=5)
         self.txt_threat_details._role = "log"
@@ -2454,6 +2510,7 @@ class FileSieveApp:
         self.lbl_prot.pack(side="left")
         self.tree_prot = self._make_tree(tab_prot,
             [("name", "File", 380), ("reason", "Why it is protected", 640)], height=14)
+        self.tree_prot.bind("<Double-1>", self._open_protected_row)
 
         # --- Log tab
         tab_log = ttk.Frame(self.notebook, style="Surface.TFrame", padding=10)
@@ -2651,6 +2708,9 @@ class FileSieveApp:
         self._item_file.clear()
         self._item_empty.clear()
         self._item_threat.clear()
+        self._item_name.clear()
+        self._item_org.clear()
+        self._item_protected.clear()
         self.selected_dupes.clear()
         self.selected_empty.clear()
         self.keeper_paths.clear()
@@ -2678,9 +2738,10 @@ class FileSieveApp:
                  f"{len(r.name_lookalikes)} name look-alike groups  •  "
                  f"{len(r.protected)} protected  •  {r.elapsed:.1f}s")
         self.lbl_dupes.configure(
-            text=f"{len(r.groups)} groups  •  recoverable: "
-                 f"{human_size(r.wasted_size)} (minus protected copies)" if r.groups
-            else "No duplicates found. 🎉")
+            text=(f"{len(r.groups)} groups  •  recoverable: "
+                  f"{human_size(r.wasted_size)} (minus protected copies)" if r.groups
+                  else "No duplicates found. 🎉")
+            + "  •  double-click a file to open it, click ✓ to toggle")
         self._log(f"Scan complete: {len(r.files)} files, {len(r.groups)} duplicate groups, "
                   f"{len(r.empty_trees)} empty trees ({r.empty_folder_count} folders), "
                   f"{len(r.protected)} protected, {len(r.errors)} errors in {r.elapsed:.1f}s")
@@ -2788,6 +2849,7 @@ class FileSieveApp:
         tree = self.tree_names
         for item in tree.get_children():
             tree.delete(item)
+        self._item_name.clear()
         if self.result is None or not self.result.name_lookalikes:
             self.lbl_names.configure(text="No copy-named look-alikes found. 🎉"
                                      if self.result else "No scan yet.")
@@ -2822,6 +2884,7 @@ class FileSieveApp:
                           ("Identical content" if group.identical else "Different content"))
                 tags = ((("protected",) if prot else ("dupe",))
                         + (("odd" if stripe % 2 else "even"),))
+                self._item_name[f"nf{stripe}"] = f
                 tree.insert(header, "end", iid=f"nf{stripe}",
                             values=(f.path.name, str(f.path.parent), human_size(f.size),
                                     (digest[:12] + "…" if digest else "— (size differs)"),
@@ -2881,7 +2944,78 @@ class FileSieveApp:
         self.btn_delete.configure(text=f"Delete {n} selected ({human_size(size)})…"
                                   if n else "Delete selected…", )
 
+    # ------------------------------------------------------------- open-on-double-click
+    def _open_with_association(self, path):
+        """Open like Explorer would: the OS association for this file type.
+        (Threats-tab rows deliberately use reveal instead — see there.)"""
+        if open_path(path):
+            self._log(f"Opened: {path}")
+        else:
+            self._messagebox.showwarning(
+                "Could not open", f"No longer exists, or no app is associated with it:\n{path}")
+
+    @staticmethod
+    def _event_row(tree, event):
+        try:
+            return tree.identify_row(event.y)
+        except Exception:
+            return ""
+
+    def _open_dupe_row(self, event=None):
+        f = self._item_file.get(self._event_row(self.tree_dupes, event) if event else "")
+        if f is not None:
+            self._open_with_association(f.path)
+
+    def _open_name_row(self, event=None):
+        f = self._item_name.get(self._event_row(self.tree_names, event) if event else "")
+        if f is not None:
+            self._open_with_association(f.path)
+
+    def _open_org_row(self, event=None):
+        entry = self._item_org.get(self._event_row(self.tree_org, event) if event else "")
+        if entry is not None:
+            target = entry.src if entry.src.exists() else entry.dst
+            if target is not None:
+                self._open_with_association(target)
+
+    def _open_empty_row(self, event=None):
+        tree_obj = self._item_empty.get(self._event_row(self.tree_empty, event) if event else "")
+        if tree_obj is not None:
+            self._open_with_association(tree_obj.path)
+
+    def _open_protected_row(self, event=None):
+        path = self._item_protected.get(
+            self._event_row(self.tree_prot, event) if event else "")
+        if path is not None:
+            self._open_with_association(path)
+
+    def _reveal_threat_row(self, event=None):
+        """Threats are suspected malware masquerades — double-click reveals
+        the file in Explorer instead of executing it."""
+        finding = self._item_threat.get(
+            self._event_row(self.tree_threats, event) if event else "")
+        if finding is not None:
+            if reveal_in_explorer(finding.path):
+                self._log(f"Revealed suspected file in Explorer (not executed): {finding.path}")
+            else:
+                self._messagebox.showwarning("Could not reveal",
+                                             f"No longer exists:\n{finding.path}")
+
+    @staticmethod
+    def _clicked_checkbox(tree, event) -> bool:
+        """Single-click selection toggling lives on the ✓ column only, so a
+        double-click anywhere on the row can open the file (Explorer-style).
+        A double-click on ✓ toggles twice — net effect: selection unchanged."""
+        if event is None:
+            return True  # keyboard (Space) toggle
+        try:
+            return tree.identify_column(event.x) == "#1"
+        except Exception:
+            return False
+
     def _toggle_dupe_row(self, _event=None):
+        if not self._clicked_checkbox(self.tree_dupes, _event):
+            return
         tree = self.tree_dupes
         sel = tree.selection()
         if not sel:
@@ -2995,11 +3129,13 @@ class FileSieveApp:
                  f"{len(self.plan) - len(movable)} skipped (protected / already in place)")
         self.btn_apply_org.configure(state="normal" if movable and not self._busy else "disabled")
         stripe = 0
+        self._item_org.clear()
         for e in self.plan:
             stripe += 1
             tags = (("odd" if stripe % 2 else "even"),) if e.status == "Move" else (("protected",),)
             status = "Move" if e.status == "Move" else f"Skip — {e.reason}"
-            tree.insert("", "end",
+            self._item_org[f"o{stripe}"] = e
+            tree.insert("", "end", iid=f"o{stripe}",
                         values=(e.category, e.src.name,
                                 str(e.dst) if e.dst else str(e.src), status), tags=tags)
 
@@ -3091,7 +3227,8 @@ class FileSieveApp:
         trees = self.result.empty_trees
         self.lbl_empty.configure(
             text=f"{len(trees)} empty tree(s)  •  {self.result.empty_folder_count} folders total  •  "
-                 "each row is a whole tree — deleting it removes every empty folder inside it")
+                 "each row is a whole tree — deleting it removes every empty folder inside it"
+                 "  •  double-click a folder to open it")
         stripe = 0
         for tree_obj in trees:
             stripe += 1
@@ -3131,6 +3268,8 @@ class FileSieveApp:
         self.tree_empty.item(iid, values=vals)
 
     def _toggle_empty_row(self, _event=None):
+        if not self._clicked_checkbox(self.tree_empty, _event):
+            return
         sel = self.tree_empty.selection()
         if not sel:
             return
@@ -3229,7 +3368,9 @@ class FileSieveApp:
             text=f"System scan: {r.total_files:,} files  •  {r.executable_files:,} executables/binaries  •  "
                  f"{len(r.findings)} potential threats  •  "
                  f"{len(r.errors) + r.dropped_errors} walk errors  •  {r.elapsed:.1f}s")
-        self.lbl_threats.configure(text=self._threat_summary_text(r))
+        self.lbl_threats.configure(
+            text=self._threat_summary_text(r)
+            + "  •  double-click reveals in Explorer (suspects are never executed)")
         for lbl in (self.lbl_dupes, self.lbl_org, self.lbl_empty):
             lbl.configure(text="— (run a normal scan for this tab)")
         self._log(f"System scan complete: {r.total_files:,} files, {r.executable_files:,} "
@@ -3340,14 +3481,10 @@ class FileSieveApp:
         f = self._selected_threat()
         if f is None:
             return
-        try:
-            if os.name == "nt":
-                import subprocess
-                subprocess.Popen(["explorer", f"/select,{f.path}"])
-            else:
-                os.startfile(str(f.path.parent))  # type: ignore[attr-defined]
-        except OSError as exc:
-            self._log(f"  ! Could not reveal {f.path}: {exc}")
+        if reveal_in_explorer(f.path):
+            self._log(f"Revealed suspected file in Explorer (not executed): {f.path}")
+        else:
+            self._log(f"  ! Could not reveal {f.path}")
 
     def _delete_threat(self):
         f = self._selected_threat()
@@ -3454,16 +3591,20 @@ class FileSieveApp:
         self.lbl_prot.configure(
             text=f"{len(self.result.protected)} protected file(s)"
                  + (f" + {len(prot_empty)} protected empty tree(s)" if prot_empty else "")
-                 + " — Sieve will not move or delete these"
+                 + " — Sieve will not move or delete these  •  double-click to open"
                  + ("" if self.var_protect.get() else "  (protection is currently OFF — override active!)"))
         stripe = 0
+        self._item_protected.clear()
         for path, reason in sorted(self.result.protected.items()):
-            tree.insert("", "end", values=(path, reason),
+            self._item_protected[f"pf{stripe}"] = Path(path)
+            tree.insert("", "end", iid=f"pf{stripe}", values=(path, reason),
                         tags=((("odd" if stripe % 2 else "even")), "protected"))
             stripe += 1
         for t in prot_empty:
-            tree.insert("", "end", values=(f"{t.path}  (empty tree, {t.folder_count} folder(s))",
-                                           t.protected_reason),
+            self._item_protected[f"pf{stripe}"] = t.path
+            tree.insert("", "end", iid=f"pf{stripe}",
+                        values=(f"{t.path}  (empty tree, {t.folder_count} folder(s))",
+                                t.protected_reason),
                         tags=((("odd" if stripe % 2 else "even")), "protected"))
             stripe += 1
         # Folders pruned as app internals are worth a footnote in the log.
