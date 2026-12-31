@@ -319,6 +319,57 @@ class TestSystemThreats(SieveCase):
         self.assertNotIn(str(bundled), by)
         self.assertIn(str(stray), by)
 
+    def test_size_and_size_delta_reported(self):
+        evil = self.write("Users/bob/Downloads/svchost.exe", b"EVIL-PAYLOAD!")       # 13 B
+        same = self.write("Users/bob/AppData/Local/Temp/svchost.exe", b"REAL-SVCHOST-BYTES")  # 18 B == genuine
+        r = fs.scan_system_drive(self.root, verify_signatures=False)
+        by = self.names(r)
+        self.assertEqual(by[str(evil)].size, 13)
+        self.assertEqual(by[str(evil)].canonical_size, 18)
+        self.assertEqual(by[str(evil)].size_delta, -5)
+        self.assertEqual(by[str(same)].size_delta, 0)
+        payload = fs.system_result_to_dict(r)
+        entry = next(e for e in payload["findings"] if e["path"] == str(evil))
+        self.assertEqual(entry["size_delta"], -5)
+        self.assertEqual(entry["expected"]["publisher"], "Microsoft Corporation")
+        self.assertIn("microsoft_learn", entry["lookup_urls"])
+
+    def test_metadata_differences_pure(self):
+        suspect = {"company": "Evil LLC", "description": "Totally legit",
+                   "file_version": "9.9.9.9"}
+        genuine = {"company": "Microsoft Corporation", "description": "Host Process for Windows Services",
+                   "file_version": "9.9.9.9", "internal_name": "svchost"}
+        diffs = fs._metadata_differences(suspect, genuine)
+        joined = "\n".join(diffs)
+        self.assertIn("Company: this file 'Evil LLC' vs genuine 'Microsoft Corporation'", joined)
+        self.assertIn("Internal name: this file '(none)' vs genuine 'svchost'", joined)
+        self.assertEqual(len(diffs), 3)  # company, description, internal name — version matches
+
+    def test_lookup_urls(self):
+        f = fs.ThreatFinding(path=Path("C:/Users/bob/Downloads/svch0st.exe"),
+                             name="svch0st.exe", sha256="abc123")
+        urls = fs.threat_lookup_urls(f)
+        self.assertIn("learn.microsoft.com", urls["microsoft_learn"])
+        self.assertIn("svch0st.exe", urls["microsoft_learn"])
+        self.assertTrue(urls["virustotal_by_sha256"].endswith("/abc123"))
+        f2 = fs.ThreatFinding(path=Path("x.exe"), name="x.exe")
+        self.assertNotIn("virustotal_by_sha256", fs.threat_lookup_urls(f2))
+        prof = fs.expected_profile("svchost.exe")
+        self.assertEqual(prof["publisher"], "Microsoft Corporation")
+        self.assertIn("{W}\\System32", prof["canonical_locations"])
+
+    @unittest.skipUnless(fs.os.name == "nt", "Windows version resources only")
+    def test_real_system_file_metadata(self):
+        kernel32 = Path(fs.os.environ.get("SystemRoot", r"C:\Windows")) / "System32" / "kernel32.dll"
+        if not kernel32.is_file():
+            self.skipTest("kernel32.dll not found")
+        meta = fs.get_file_metadata(kernel32)
+        self.assertIn("microsoft", meta.get("company", "").lower())
+        self.assertTrue(meta.get("description"))
+        # A text file has no version resource.
+        txt = self.write("plain.txt", b"hello")
+        self.assertEqual(fs.get_file_metadata(txt), {})
+
     def test_check_signatures_unavailable_is_safe(self):
         # On non-Windows / without PowerShell this must return {} gracefully.
         result = fs.check_signatures([str(self.real_svchost)])

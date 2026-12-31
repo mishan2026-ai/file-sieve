@@ -102,6 +102,24 @@ binaries, so a *replaced* real `lsass.exe` shows up as tampering) get an
 **Authenticode signature check** via PowerShell; unsigned/invalid results
 escalate severity.
 
+Each finding also reports **file-size differences** (suspect vs genuine copy,
+in bytes and %) and **Windows version-metadata differences** — CompanyName,
+FileDescription, FileVersion, InternalName, OriginalFilename, ProductName,
+Copyright — read from the file's version resource and diffed field-by-field
+against the genuine system copy on this machine (a suspect whose CompanyName
+isn't “Microsoft Corporation”, or which has no version info at all, is called
+out and escalated). Reports (CLI, JSON and text export) carry `size`,
+`canonical_size`, `size_delta`, `metadata`/`canonical_metadata`/
+`metadata_differences`, and an `expected` profile (publisher, canonical
+locations, kind).
+
+**Lookups:** the Threats tab has *Microsoft Learn ↗* (official Microsoft
+documentation search for the filename) and *VirusTotal by hash ↗* (free
+SHA-256 lookup) buttons for the selected file, and the CLI gains
+`--lookup-urls` to print the same links. Opening one sends only the
+filename/hash in the URL to that site in your own browser — Sieve never
+uploads file contents, downloads anything, or needs an API key/account.
+
 False-positive guards: Windows' component stores (`WinSxS`, `DriverStore`,
 `servicing`, `assembly`, `WindowsApps`, `Microsoft.NET\Framework*`) and
 genuine system directories are never flagged by location; bundled runtime
@@ -141,4 +159,6 @@ files), keeper strategies, every protection heuristic, organize planning
 empty-tree detection/deletion (maximal trees, `.gitkeep`/hidden blockers,
 protected app/project trees, refusing trees that are no longer empty), and
 fake-system-file detection (impostors vs planted identical copies, typosquat/
-leetspeak/homoglyph names, double extensions, WinSxS whitelisting).
+leetspeak/homoglyph names, double extensions, WinSxS whitelisting), and
+size/metadata comparison + lookup URLs (including reading a real
+`kernel32.dll` version resource).

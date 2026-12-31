@@ -31,7 +31,10 @@ Safety model
   wrong place, typosquats (edit distance, leetspeak, homoglyphs), deceptive
   double extensions and RTLO spoofing — cross-checked by SHA-256 comparison
   against the genuine system copies on the same drive and by Authenticode
-  signature verification. Findings are *potential* threats to investigate,
+  signature verification, with file-size deltas and version-metadata
+  (company/author/description/version) differences, plus free Microsoft
+  Learn / VirusTotal lookup links per finding. Findings are *potential*
+  threats to investigate,
   not verdicts; Windows' own component stores (WinSxS, DriverStore, …) and
   genuine system directories are whitelisted by location.
 """
@@ -752,6 +755,23 @@ class ThreatFinding:
     sha256: str | None = None
     signer: str | None = None             # Authenticode status/signer, if checked
     related: list[str] = field(default_factory=list)  # other paths, same content
+    # Size comparison against the genuine system copy on this drive.
+    size: int | None = None
+    canonical_size: int | None = None
+    # Windows version-resource metadata (company, description, version, ...)
+    # for this file and for the genuine copy, plus human-readable differences.
+    metadata: dict[str, str] = field(default_factory=dict)
+    canonical_metadata: dict[str, str] = field(default_factory=dict)
+    metadata_differences: list[str] = field(default_factory=list)
+
+    @property
+    def size_delta(self) -> int | None:
+        if self.size is None or self.canonical_size is None:
+            return None
+        return self.size - self.canonical_size
+
+    def lookup_urls(self) -> dict[str, str]:
+        return threat_lookup_urls(self)
 
     def add(self, severity: str, reason: str):
         if SEVERITY_RANK.get(severity, 0) > SEVERITY_RANK.get(self.severity, 0):
@@ -904,6 +924,118 @@ def _is_reparse(path: Path) -> bool:
         return bool(getattr(path.lstat(), "st_file_attributes", 0) & 0x400)
     except OSError:
         return False
+
+
+# Windows version-resource fields compared between a suspect file and the
+# genuine system copy: (internal key, version-info string name, report label)
+METADATA_FIELDS = [
+    ("company", "CompanyName", "Company"),
+    ("description", "FileDescription", "Description"),
+    ("file_version", "FileVersion", "File version"),
+    ("internal_name", "InternalName", "Internal name"),
+    ("original_filename", "OriginalFilename", "Original filename"),
+    ("product_name", "ProductName", "Product"),
+    ("product_version", "ProductVersion", "Product version"),
+    ("legal_copyright", "LegalCopyright", "Copyright"),
+]
+
+
+def get_file_metadata(path: str | Path) -> dict[str, str]:
+    """Windows version-resource metadata (company, description, versions...).
+
+    Returns {} for non-PE files, missing files, and non-Windows platforms.
+    This is the same data Explorer's Details tab shows.
+    """
+    if os.name != "nt":
+        return {}
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        version = ctypes.windll.version
+        version.GetFileVersionInfoSizeW.argtypes = [wintypes.LPCWSTR, ctypes.POINTER(wintypes.DWORD)]
+        version.GetFileVersionInfoSizeW.restype = wintypes.DWORD
+        version.GetFileVersionInfoW.argtypes = [wintypes.LPCWSTR, wintypes.DWORD,
+                                                wintypes.DWORD, ctypes.c_void_p]
+        version.GetFileVersionInfoW.restype = wintypes.BOOL
+        version.VerQueryValueW.argtypes = [ctypes.c_void_p, wintypes.LPCWSTR,
+                                           ctypes.POINTER(ctypes.c_void_p),
+                                           ctypes.POINTER(wintypes.UINT)]
+        version.VerQueryValueW.restype = wintypes.BOOL
+
+        target = str(path)
+        size = version.GetFileVersionInfoSizeW(target, None)
+        if not size:
+            return {}
+        buffer = ctypes.create_string_buffer(size)
+        if not version.GetFileVersionInfoW(target, 0, size, buffer):
+            return {}
+
+        def query(sub_block: str):
+            ptr = ctypes.c_void_p()
+            length = wintypes.UINT()
+            if version.VerQueryValueW(buffer, sub_block, ctypes.byref(ptr),
+                                      ctypes.byref(length)) and ptr.value:
+                return ptr, length.value
+            return None, 0
+
+        lang, codepage = 0x0409, 1200  # en-US / Unicode defaults
+        ptr, length = query("\\VarFileInfo\\Translation")
+        if ptr is not None and length >= 4:
+            words = ctypes.cast(ptr, ctypes.POINTER(ctypes.c_ushort))
+            lang, codepage = words[0], words[1]
+
+        metadata: dict[str, str] = {}
+        for key, string_name, _label in METADATA_FIELDS:
+            ptr, length = query(f"\\StringFileInfo\\{lang:04x}{codepage:04x}\\{string_name}")
+            if ptr is not None and length:
+                value = ctypes.wstring_at(ptr.value, length).strip("\x00").strip()
+                if value:
+                    metadata[key] = value
+        return metadata
+    except Exception:
+        return {}
+
+
+def _metadata_differences(suspect: dict[str, str],
+                          canonical: dict[str, str]) -> list[str]:
+    """Human-readable per-field differences between two metadata dicts."""
+    lines: list[str] = []
+    for key, _string_name, label in METADATA_FIELDS:
+        s_val, c_val = suspect.get(key, ""), canonical.get(key, "")
+        if s_val != c_val and (s_val or c_val):
+            lines.append(f"{label}: this file '{s_val or '(none)'}' "
+                         f"vs genuine '{c_val or '(none)'}'")
+    return lines
+
+
+def expected_profile(name: str) -> dict[str, str]:
+    """What the genuine file is expected to claim, from the built-in lexicon
+    of Microsoft OS binaries (canonical locations are resolved at scan time
+    against the copies actually present on this machine)."""
+    lower = name.lower()
+    known = lower in SYSTEM_BINARIES or lower.startswith(("api-ms-win-", "ext-ms-win-"))
+    return {
+        "publisher": "Microsoft Corporation" if known else "Unknown — not a known system filename",
+        "canonical_locations": list(SYSTEM_BINARIES.get(lower, _WIN_DIRS)) if known else [],
+        "kind": _SYSTEM_KIND.get(lower, "redistributable" if lower.startswith("api-ms-") else "unknown"),
+    }
+
+
+def threat_lookup_urls(finding: ThreatFinding) -> dict[str, str]:
+    """Free, no-signup web lookups for a finding. Only the filename / SHA-256
+    hash go into the URL — never file contents, and nothing is downloaded or
+    executed. Intended to be opened in the user's own browser."""
+    from urllib.parse import quote
+
+    urls = {
+        "microsoft_learn": "https://learn.microsoft.com/en-us/search/?terms="
+                           + quote(finding.name),
+    }
+    if finding.sha256:
+        urls["virustotal_by_sha256"] = \
+            f"https://www.virustotal.com/gui/search/{finding.sha256}"
+    return urls
 
 
 def check_signatures(paths: list[str]) -> dict[str, tuple[str, str]]:
@@ -1220,6 +1352,79 @@ def scan_system_drive(root: str | Path, *, verify_signatures: bool = True,
                             f"verification ('{status}') — possible tampering/replacement")
                 findings[k] = finding
 
+    # --- Size + version-metadata comparison against the genuine copy ------
+    # Prefer a canonical copy actually present on this drive (System32 over
+    # SysWOW64); fall back to the lexicon's canonical template path.
+    canonical_actual: dict[str, Path] = {}
+    for canon_name, canon_files in canonical_by_name.items():
+        ordered = sorted(canon_files,
+                         key=lambda f: 0 if f.path.parent.name.lower() == "system32" else 1)
+        canonical_actual[canon_name] = ordered[0].path
+
+    meta_cache: dict[str, dict[str, str]] = {}
+
+    def cached_metadata(p: Path) -> dict[str, str]:
+        k = _key(p)
+        if k not in meta_cache:
+            meta_cache[k] = get_file_metadata(p)
+        return meta_cache[k]
+
+    for finding in list(findings.values()):
+        check_cancel()
+        try:
+            finding.size = finding.path.stat().st_size
+        except OSError:
+            finding.size = None
+        canon_str = (str(canonical_actual[finding.name.lower()])
+                     if finding.name.lower() in canonical_actual
+                     else finding.canonical_path)
+        canon_path = Path(canon_str) if canon_str else None
+        finding.metadata = cached_metadata(finding.path)
+        if canon_path is None or not canon_path.is_file():
+            if canon_str:
+                finding.canonical_path = canon_str
+            continue
+        if _key(canon_path) == _key(finding.path):
+            finding.canonical_path = str(canon_path)
+            finding.canonical_size = finding.size
+            finding.canonical_metadata = finding.metadata
+            continue
+        finding.canonical_path = str(canon_path)
+        try:
+            finding.canonical_size = canon_path.stat().st_size
+        except OSError:
+            finding.canonical_size = None
+        finding.canonical_metadata = cached_metadata(canon_path)
+        finding.metadata_differences = _metadata_differences(
+            finding.metadata, finding.canonical_metadata)
+
+        if finding.size_delta:
+            pct = (finding.size_delta * 100.0 / finding.canonical_size
+                   if finding.canonical_size else 0.0)
+            finding.add(finding.severity,
+                        f"size differs from the genuine file by {finding.size_delta:+,} bytes "
+                        f"({pct:+.1f}%): {finding.size:,} B vs {finding.canonical_size:,} B")
+
+        canon_company = finding.canonical_metadata.get("company", "")
+        if canon_company and "microsoft" in canon_company.lower():
+            sus_company = finding.metadata.get("company", "")
+            if not finding.metadata:
+                reason = (f"no Windows version metadata at all (no CompanyName/author, "
+                          f"description or version), while the genuine file carries "
+                          f"CompanyName '{canon_company}'")
+                if finding.name.lower() in CRITICAL_PROCESSES:
+                    finding.escalate(reason)
+                else:
+                    finding.add(finding.severity, reason)
+            elif sus_company and sus_company.lower() != canon_company.lower():
+                finding.escalate(
+                    f"CompanyName is '{sus_company}' — the genuine file's company is "
+                    f"'{canon_company}'")
+            elif not sus_company:
+                finding.add(finding.severity,
+                            f"CompanyName is missing, while the genuine file's is "
+                            f"'{canon_company}'")
+
     result.findings = sorted(findings.values(),
                              key=lambda x: (-SEVERITY_RANK.get(x.severity, 0), str(x.path)))
     result.elapsed = time.time() - started
@@ -1237,7 +1442,13 @@ def system_result_to_dict(r: SystemScanResult) -> dict:
             {"path": str(f.path), "name": f.name, "severity": f.severity,
              "reasons": f.reasons, "canonical_path": f.canonical_path,
              "comparison": f.comparison, "sha256": f.sha256,
-             "signer": f.signer, "related": f.related}
+             "signer": f.signer, "related": f.related,
+             "size": f.size, "canonical_size": f.canonical_size,
+             "size_delta": f.size_delta,
+             "expected": expected_profile(f.name),
+             "metadata": f.metadata, "canonical_metadata": f.canonical_metadata,
+             "metadata_differences": f.metadata_differences,
+             "lookup_urls": threat_lookup_urls(f)}
             for f in r.findings],
         "errors": r.errors,
     }
@@ -1443,8 +1654,23 @@ def run_cli(args: argparse.Namespace) -> int:
                 print(f"    genuine file should be: {f.canonical_path}")
             if f.signer:
                 print(f"    signature: {f.signer}")
+            if f.size is not None:
+                delta_txt = ""
+                if f.size_delta is not None and f.canonical_size:
+                    pct = f.size_delta * 100.0 / f.canonical_size
+                    delta_txt = (f" (genuine: {f.canonical_size:,} B, "
+                                 f"delta {f.size_delta:+,} B / {pct:+.1f}%)")
+                print(f"    size: {f.size:,} B{delta_txt}")
+            for diff in f.metadata_differences:
+                print(f"    metadata differs — {diff}")
+            if f.metadata and not f.metadata_differences and f.canonical_metadata:
+                print(f"    metadata matches genuine copy (company: "
+                      f"{f.metadata.get('company', '?')})")
             if f.sha256:
                 print(f"    sha256: {f.sha256}")
+            if args.lookup_urls:
+                for label, url in threat_lookup_urls(f).items():
+                    print(f"    lookup ({label}): {url}")
         if args.json:
             payload = system_result_to_dict(sresult)
             Path(args.json).write_text(json.dumps(payload, indent=2), encoding="utf-8")
@@ -1882,12 +2108,21 @@ class FileSieveApp:
         self.btn_threat_reveal = ttk.Button(bar_t, text="Reveal in Explorer",
                                             command=self._reveal_threat, state="disabled")
         self.btn_threat_reveal.pack(side="right", padx=(6, 0))
+        self.btn_lookup_vt = ttk.Button(bar_t, text="VirusTotal by hash ↗",
+                                        command=lambda: self._open_lookup("virustotal_by_sha256"),
+                                        state="disabled")
+        self.btn_lookup_vt.pack(side="right", padx=(6, 0))
+        self.btn_lookup_ms = ttk.Button(bar_t, text="Microsoft Learn ↗",
+                                        command=lambda: self._open_lookup("microsoft_learn"),
+                                        state="disabled")
+        self.btn_lookup_ms.pack(side="right", padx=(6, 0))
         ttk.Button(bar_t, text="Export report…", command=self._export_threats).pack(side="right", padx=(6, 0))
         ttk.Button(bar_t, text="Copy summary", command=self._copy_threat_summary).pack(side="right", padx=(6, 0))
         self.tree_threats = self._make_tree(tab_threats,
-            [("sev", "Severity", 95), ("name", "File", 230), ("path", "Path", 450),
-             ("comparison", "Comparison vs genuine system copy", 380),
-             ("signature", "Signature", 280)], height=10)
+            [("sev", "Severity", 90), ("name", "File", 220), ("path", "Path", 400),
+             ("size", "Size vs genuine", 190),
+             ("comparison", "Comparison vs genuine system copy", 340),
+             ("signature", "Signature", 250)], height=10)
         self.tree_threats.bind("<<TreeSelect>>", lambda _e: self._show_threat_details())
         self.txt_threat_details = tk.Text(tab_threats, wrap="word", relief="flat", borderwidth=0,
                                           font=("Consolas", 10), padx=10, pady=8, height=5)
@@ -2111,6 +2346,8 @@ class FileSieveApp:
         self.btn_apply_org.configure(state="disabled")
         self.btn_threat_delete.configure(state="disabled")
         self.btn_threat_reveal.configure(state="disabled")
+        self.btn_lookup_ms.configure(state="disabled")
+        self.btn_lookup_vt.configure(state="disabled")
         self.txt_threat_details.delete("1.0", "end")
 
     def _show_result(self):
@@ -2584,11 +2821,23 @@ class FileSieveApp:
             self._item_threat[iid] = f
             tree.insert("", "end", iid=iid,
                         values=(f.severity, f.name, str(f.path),
+                                self._size_vs_genuine_text(f),
                                 f.comparison or (f.reasons[0] if f.reasons else ""),
                                 f.signer or "—"),
                         tags=(sev_tag.get(f.severity, "med"), "odd" if stripe % 2 else "even"))
         if not r.findings:
             self._log("No files mimicking system filenames were found. 🎉")
+
+    @staticmethod
+    def _size_vs_genuine_text(f: ThreatFinding) -> str:
+        if f.size is None:
+            return "—"
+        if f.canonical_size is None:
+            return human_size(f.size)
+        if f.size_delta == 0:
+            return f"{human_size(f.size)} = genuine"
+        pct = f.size_delta * 100.0 / f.canonical_size if f.canonical_size else 0.0
+        return f"{human_size(f.size)} (Δ {f.size_delta:+,} B, {pct:+.1f}%)"
 
     def _selected_threat(self) -> ThreatFinding | None:
         sel = self.tree_threats.selection()
@@ -2596,8 +2845,12 @@ class FileSieveApp:
 
     def _show_threat_details(self):
         f = self._selected_threat()
-        self.btn_threat_delete.configure(state="normal" if f and not self._busy else "disabled")
-        self.btn_threat_reveal.configure(state="normal" if f and not self._busy else "disabled")
+        busy_off = "normal" if f and not self._busy else "disabled"
+        self.btn_threat_delete.configure(state=busy_off)
+        self.btn_threat_reveal.configure(state=busy_off)
+        self.btn_lookup_ms.configure(state=busy_off)
+        self.btn_lookup_vt.configure(
+            state="normal" if f and f.sha256 and not self._busy else "disabled")
         box = self.txt_threat_details
         box.delete("1.0", "end")
         if f is None:
@@ -2606,6 +2859,23 @@ class FileSieveApp:
         lines += [f"  - {reason}" for reason in f.reasons]
         if f.comparison:
             lines.append(f"Comparison: {f.comparison}")
+        if f.size is not None:
+            lines.append(f"Size: {f.size:,} bytes"
+                         + (f"  (genuine: {f.canonical_size:,} bytes, "
+                            f"delta {f.size_delta:+,} bytes)" if f.canonical_size else ""))
+        exp = expected_profile(f.name)
+        if exp["publisher"].startswith("Microsoft"):
+            lines.append(f"Expected (genuine system file): publisher {exp['publisher']}, "
+                         f"kind {exp['kind']}")
+        if f.metadata_differences:
+            lines.append("Metadata differs from the genuine copy:")
+            lines += [f"  - {d}" for d in f.metadata_differences]
+        elif f.metadata and f.canonical_metadata:
+            lines.append(f"Metadata matches genuine copy (company: "
+                         f"{f.metadata.get('company', '?')})")
+        elif f.canonical_metadata and not f.metadata:
+            lines.append("Metadata: no version info of its own, while the genuine file "
+                         f"carries company '{f.canonical_metadata.get('company', '?')}'")
         if f.canonical_path:
             lines.append(f"Genuine file should be: {f.canonical_path}")
         if f.sha256:
@@ -2615,7 +2885,26 @@ class FileSieveApp:
         if f.related:
             lines.append("Same content also at:")
             lines += [f"  = {p}" for p in f.related]
+        for label, url in threat_lookup_urls(f).items():
+            lines.append(f"Lookup ({label}): {url}")
         box.insert("end", "\n".join(lines))
+
+    def _open_lookup(self, kind: str):
+        """Open a free web lookup in the user's browser. Only the filename or
+        SHA-256 goes into the URL — the file itself is never uploaded, and
+        nothing is downloaded or executed by Sieve."""
+        f = self._selected_threat()
+        if f is None:
+            return
+        url = threat_lookup_urls(f).get(kind)
+        if not url:
+            self._messagebox.showinfo("No hash yet",
+                                      "This finding has no SHA-256 to look up. "
+                                      "Re-run the system scan to compute it.")
+            return
+        import webbrowser
+        webbrowser.open(url)
+        self._log(f"Opened {kind} lookup for {f.name} (filename/hash only — no file sent)")
 
     def _reveal_threat(self):
         f = self._selected_threat()
@@ -2675,6 +2964,8 @@ class FileSieveApp:
             self.txt_threat_details.delete("1.0", "end")
             self.btn_threat_delete.configure(state="disabled")
             self.btn_threat_reveal.configure(state="disabled")
+            self.btn_lookup_ms.configure(state="disabled")
+            self.btn_lookup_vt.configure(state="disabled")
         self.lbl_status.configure(text="Done")
 
     def _copy_threat_summary(self):
@@ -2684,7 +2975,8 @@ class FileSieveApp:
             return
         lines = [self._threat_summary_text(r), f"Root: {r.root}", ""]
         for f in r.findings:
-            lines.append(f"[{f.severity}] {f.path} — {f.comparison or f.reasons[0]}")
+            size_txt = (f" | size Δ {f.size_delta:+,} B vs genuine" if f.size_delta else "")
+            lines.append(f"[{f.severity}] {f.path} — {f.comparison or f.reasons[0]}{size_txt}")
         self.root.clipboard_clear()
         self.root.clipboard_append("\n".join(lines))
         self._log("Threat summary copied to the clipboard.")
@@ -2706,8 +2998,15 @@ class FileSieveApp:
                 lines += [f"[{f.severity}] {f.path}"] + [f"    - {x}" for x in f.reasons]
                 if f.comparison:
                     lines.append(f"    comparison: {f.comparison}")
+                if f.size is not None:
+                    lines.append(f"    size: {f.size:,} B"
+                                 + (f" (genuine {f.canonical_size:,} B, delta {f.size_delta:+,} B)"
+                                    if f.canonical_size else ""))
+                lines += [f"    metadata differs — {d}" for d in f.metadata_differences]
                 if f.signer:
                     lines.append(f"    signature: {f.signer}")
+                for label, url in threat_lookup_urls(f).items():
+                    lines.append(f"    lookup ({label}): {url}")
             Path(chosen).write_text("\n".join(lines), encoding="utf-8")
         else:
             Path(chosen).write_text(
@@ -2769,6 +3068,10 @@ def main(argv=None) -> int:
                              "real system copies and reports potential threats")
     parser.add_argument("--no-signature-check", action="store_true",
                         help="Skip Authenticode signature verification in --system-scan")
+    parser.add_argument("--lookup-urls", action="store_true",
+                        help="With --system-scan, print free web lookup links per finding "
+                             "(Microsoft Learn search by filename, VirusTotal by SHA-256). "
+                             "Only the name/hash go into the URL — no file is uploaded")
     args = parser.parse_args(argv)
 
     if args.path or args.organize or args.undo or args.delete_empty_trees or args.system_scan:
