@@ -344,10 +344,40 @@ class EmptyTree:
 
 
 @dataclass
+class NameLookalikeGroup:
+    """Files whose names differ only by a copy/download suffix
+    (`image.jpg` vs `image (1).jpg` vs `Copy of image.jpg`).
+
+    The name resemblance is only a hint — `verdict` is decided by size and
+    SHA-256: "identical" means the bytes provably match (a normal duplicate);
+    "different" means the contents differ despite the names, so both copies
+    may be wanted (an edit, a recompression, a different crop…).
+    """
+    normalized_name: str                       # e.g. "imageme1.jpg"
+    files: list[FileInfo] = field(default_factory=list)
+    hashes: dict[str, str] = field(default_factory=dict)  # str(path) -> sha256 (when computed)
+    verdict: str = ""                          # "identical" | "different" | "mixed"
+
+    @property
+    def identical(self) -> bool:
+        return self.verdict == "identical"
+
+    def identical_subgroups(self) -> list[list[FileInfo]]:
+        """Subsets of files sharing both size and (computed) hash."""
+        by_hash: dict[tuple[int, str], list[FileInfo]] = defaultdict(list)
+        for f in self.files:
+            digest = self.hashes.get(str(f.path))
+            if digest:
+                by_hash[(f.size, digest)].append(f)
+        return [fs for fs in by_hash.values() if len(fs) > 1]
+
+
+@dataclass
 class ScanResult:
     root: Path
     files: list[FileInfo] = field(default_factory=list)
     groups: list[DupGroup] = field(default_factory=list)
+    name_lookalikes: list[NameLookalikeGroup] = field(default_factory=list)
     empty_trees: list[EmptyTree] = field(default_factory=list)
     protected: dict[str, str] = field(default_factory=dict)  # str(path) -> reason
     skipped_dirs: list[str] = field(default_factory=list)
@@ -493,8 +523,87 @@ def _find_duplicate_groups(files: list[FileInfo], min_size: int = 0,
     return groups
 
 
+# Copy/download suffixes browsers and file managers append. Deliberately
+# NOT stripped: trailing digits alone (`photo1` vs `photo2` are different
+# photos), underscores/dates, or any other part of the real name.
+_COPY_SUFFIX_RE = re.compile(
+    r"(\s*\(\d+\)|\s*-\s*copy|\s+copy|[_-]copy|[_-]duplicate|\s*\(\d+\)\s*-\s*copy)$")
+_COPY_PREFIX_RE = re.compile(r"^copy of\s+", re.IGNORECASE)
+
+
+def normalize_name_for_duplicates(filename: str) -> tuple[str, str]:
+    """(normalized stem, extension) for copy-name grouping.
+
+    `imageMe1 (1).JPG` -> (`imageme1`, `.jpg`); `Copy of report - Copy.pdf`
+    -> (`report`, `.pdf`); `photo2.jpg` stays (`photo2`, `.jpg`).
+    """
+    p = Path(filename)
+    stem, ext = p.stem.lower(), p.suffix.lower()
+    if filename.lower().endswith(".tar.gz"):
+        stem, ext = p.name[:-7].lower(), ".tar.gz"
+    stem = stem.strip().rstrip(".")
+    stem = _COPY_PREFIX_RE.sub("", stem)
+    while True:
+        stripped = _COPY_SUFFIX_RE.sub("", stem).strip().rstrip(".")
+        if stripped == stem:
+            break
+        stem = stripped
+    return stem, ext
+
+
+def detect_name_lookalikes(files: list[FileInfo],
+                         known_hashes: dict[str, str] | None = None,
+                         errors: list[str] | None = None,
+                         cancel: threading.Event | None = None) -> list[NameLookalikeGroup]:
+    """Group files whose names differ only by a copy suffix, then verify
+    each group by size and SHA-256 (hashes computed only when sizes match,
+    or reused from duplicate detection when available)."""
+    if errors is None:
+        errors = []
+    known_hashes = known_hashes or {}
+    grouped: dict[tuple[str, str], list[FileInfo]] = defaultdict(list)
+    for f in files:
+        stem, ext = normalize_name_for_duplicates(f.path.name)
+        if stem:
+            grouped[(stem, ext)].append(f)
+
+    groups: list[NameLookalikeGroup] = []
+    for (stem, ext), members in sorted(grouped.items()):
+        if len(members) < 2 or len({m.path.name.lower() for m in members}) < 2:
+            continue  # same filename in different folders is plain duplicate territory
+        members.sort(key=lambda f: str(f.path))
+        group = NameLookalikeGroup(normalized_name=f"{stem}{ext}", files=members)
+        sizes = {m.size for m in members}
+        if len(sizes) == 1:
+            for m in members:
+                if cancel is not None and cancel.is_set():
+                    raise ScanCancelled()
+                digest = known_hashes.get(str(m.path)) or _hash(
+                    m.path, errors=errors, cancel=cancel)
+                if digest:
+                    group.hashes[str(m.path)] = digest
+            distinct = {group.hashes.get(str(m.path)) for m in members}
+            if None not in distinct and len(distinct) == 1:
+                group.verdict = "identical"
+            elif group.identical_subgroups():
+                group.verdict = "mixed"  # some copies identical, at least one differs
+            else:
+                group.verdict = "different"
+        else:
+            # Different sizes prove not-all-identical without reading a byte;
+            # identical pairs may still hide inside (via already-known hashes).
+            for m in members:  # reuse any hashes duplicate detection already computed
+                if str(m.path) in known_hashes:
+                    group.hashes[str(m.path)] = known_hashes[str(m.path)]
+            group.verdict = "mixed" if group.identical_subgroups() else "different"
+        groups.append(group)
+    groups.sort(key=lambda g: (g.verdict != "different", g.normalized_name))
+    return groups
+
+
 def scan_root(root: str | Path, *, min_size: int = 0, include_hidden: bool = False,
               follow_symlinks: bool = False, find_duplicates: bool = True,
+              find_name_lookalikes: bool = True,
               find_empty: bool = True,
               compute_protection: bool = True,
               exclude_dirs: set[str] | None = None,
@@ -600,6 +709,12 @@ def scan_root(root: str | Path, *, min_size: int = 0, include_hidden: bool = Fal
         result.groups = _find_duplicate_groups(collected, min_size,
                                                progress=progress, cancel=cancel,
                                                errors=result.errors)
+
+    if find_name_lookalikes:
+        known = {str(f.path): g.digest for g in result.groups for f in g.files}
+        eligible = [f for f in collected if f.size >= max(min_size, 0)]
+        result.name_lookalikes = detect_name_lookalikes(
+            eligible, known_hashes=known, errors=result.errors, cancel=cancel)
 
     result.elapsed = time.time() - started
     return result
@@ -1847,6 +1962,7 @@ def run_cli(args: argparse.Namespace) -> int:
     try:
         result = scan_root(root, min_size=min_size, include_hidden=args.hidden,
                            find_duplicates=not args.no_duplicates,
+                           find_name_lookalikes=not args.no_name_lookalikes,
                            find_empty=not args.no_empty,
                            compute_protection=protector is not None,
                            exclude_dirs=excl, progress=progress)
@@ -1860,6 +1976,19 @@ def run_cli(args: argparse.Namespace) -> int:
           f"under {root} in {result.elapsed:.1f}s")
     print(f"Duplicate groups: {len(result.groups)} ({n_dup_files} files) — "
           f"wasted space: {human_size(result.wasted_size)}")
+    print(f"Name look-alike groups: {len(result.name_lookalikes)} "
+          f"({sum(1 for g in result.name_lookalikes if g.verdict == 'identical')} identical-content, "
+          f"{sum(1 for g in result.name_lookalikes if g.verdict == 'mixed')} mixed, "
+          f"{sum(1 for g in result.name_lookalikes if g.verdict == 'different')} different-content)")
+    for g in result.name_lookalikes:
+        verdict = ("identical content — true duplicates" if g.verdict == "identical" else
+                   "MIXED — some copies identical, some different" if g.verdict == "mixed" else
+                   "DIFFERENT content despite similar names — check before deleting")
+        print(f"  {g.normalized_name} [{verdict}]")
+        for f in g.files:
+            digest = g.hashes.get(str(f.path), "")
+            print(f"    {f.path} ({human_size(f.size)}"
+                  + (f", sha256 {digest[:12]}…" if digest else "") + ")")
     print(f"Protected files (left alone): {len(result.protected)}")
     print(f"Empty folder trees: {len(result.empty_trees)} "
           f"({result.empty_folder_count} folders) — entire trees, no files inside")
@@ -1876,6 +2005,11 @@ def run_cli(args: argparse.Namespace) -> int:
             "duplicate_groups": [
                 {"sha256": g.digest, "size": g.size, "wasted": g.wasted,
                  "files": [str(f.path) for f in g.files]} for g in result.groups],
+            "name_lookalikes": [
+                {"normalized_name": g.normalized_name, "verdict": g.verdict,
+                 "files": [{"path": str(f.path), "size": f.size,
+                            "sha256": g.hashes.get(str(f.path))} for f in g.files]}
+                for g in result.name_lookalikes],
             "empty_trees": [
                 {"path": str(t.path), "folder_count": t.folder_count,
                  "protected_reason": t.protected_reason} for t in result.empty_trees],
@@ -1990,6 +2124,7 @@ class FileSieveApp:
         self.var_mode = tkv.StringVar(value="By category")
         self.var_find_dupes = tkv.BooleanVar(value=True)
         self.var_find_empty = tkv.BooleanVar(value=True)
+        self.var_name_lookalikes = tkv.BooleanVar(value=True)
         self.var_system_scan = tkv.BooleanVar(value=False)
         self.var_protect = tkv.BooleanVar(value=True)
         self.var_hidden = tkv.BooleanVar(value=False)
@@ -2194,6 +2329,8 @@ class FileSieveApp:
                                   values=["By category", "By extension"])
         mode_combo.grid(row=4, column=1, sticky="w", pady=3)
         mode_combo.bind("<<ComboboxSelected>>", lambda _e: self._refresh_after_scan(rebuild=True))
+        check(opts, "Flag copy-named look-alikes (e.g. “image (1).jpg”)",
+              self.var_name_lookalikes, 2, 4)
         for c in range(3):
             opts.grid_columnconfigure(c, weight=1)
 
@@ -2218,6 +2355,22 @@ class FileSieveApp:
              ("size", "Size", 95), ("modified", "Modified", 150), ("status", "Status", 150)],
             height=14)
         self.tree_dupes.bind("<Double-1>", self._toggle_dupe_row)
+
+        # --- Name look-alikes tab
+        tab_names = ttk.Frame(self.notebook, style="Surface.TFrame", padding=10)
+        self.notebook.add(tab_names, text="Name look-alikes")
+        bar_n = ttk.Frame(tab_names, style="Surface.TFrame")
+        bar_n.pack(fill="x", pady=(0, 8))
+        self.lbl_names = ttk.Label(bar_n, text="No scan yet.", style="Muted.TLabel")
+        self.lbl_names.pack(side="left")
+        self.btn_delete_names = ttk.Button(bar_n, text="Delete identical copies…",
+                                           style="Danger.TButton",
+                                           command=self._delete_lookalike_identical,
+                                           state="disabled")
+        self.btn_delete_names.pack(side="right")
+        self.tree_names = self._make_tree(tab_names,
+            [("name", "File", 280), ("folder", "Folder", 400), ("size", "Size", 95),
+             ("sha256", "SHA-256 (first 12)", 150), ("status", "Verdict", 300)], height=14)
 
         # --- Organize tab
         tab_org = ttk.Frame(self.notebook, style="Surface.TFrame", padding=10)
@@ -2396,6 +2549,7 @@ class FileSieveApp:
         opts = dict(min_size=int(self.var_min_mb.get() or 0) * 1024 * 1024,
                     include_hidden=self.var_hidden.get(),
                     find_duplicates=self.var_find_dupes.get(),
+                    find_name_lookalikes=self.var_name_lookalikes.get(),
                     find_empty=self.var_find_empty.get(),
                     compute_protection=self.var_protect.get(),
                     exclude_dirs=exclude)
@@ -2504,6 +2658,7 @@ class FileSieveApp:
         self.threat_result = None
         self.btn_delete.configure(state="disabled")
         self.btn_delete_empty.configure(state="disabled")
+        self.btn_delete_names.configure(state="disabled")
         self.btn_apply_org.configure(state="disabled")
         self.btn_threat_delete.configure(state="disabled")
         self.btn_threat_reveal.configure(state="disabled")
@@ -2520,6 +2675,7 @@ class FileSieveApp:
             text=f"{len(r.files)} files  •  {human_size(r.total_size)}  •  "
                  f"{len(r.groups)} duplicate groups ({n_dup} files, wasted {human_size(r.wasted_size)})  •  "
                  f"{len(r.empty_trees)} empty trees ({r.empty_folder_count} folders)  •  "
+                 f"{len(r.name_lookalikes)} name look-alike groups  •  "
                  f"{len(r.protected)} protected  •  {r.elapsed:.1f}s")
         self.lbl_dupes.configure(
             text=f"{len(r.groups)} groups  •  recoverable: "
@@ -2536,6 +2692,7 @@ class FileSieveApp:
             self._log(f"  …and {max(0, len(r.skipped_dirs) - 20)} more skipped folders")
 
         self._populate_duplicates()
+        self._populate_name_lookalikes()
         self._populate_empty()
         self._populate_protected()
         if self.var_organize.get():
@@ -2601,6 +2758,118 @@ class FileSieveApp:
                             values=(check, f.path.name, str(f.path.parent),
                                     human_size(f.size), when, status), tags=tags)
         self._update_delete_button()
+
+    # ------------------------------------------------------------- name look-alikes UI
+    def _lookalike_deletable(self) -> list[Path]:
+        """Copies beyond the keeper in each identical-content look-alike subgroup.
+
+        Keeper = the plain-named original (`image.jpg` over `image (1).jpg`),
+        then shortest path. Protected files are never deletable.
+        """
+        if self.result is None:
+            return []
+        protected = self.result.protected
+        deletable: list[Path] = []
+        for group in self.result.name_lookalikes:
+            for subgroup in group.identical_subgroups():
+                def keeper_key(f: FileInfo):
+                    original, _ext = normalize_name_for_duplicates(f.path.name)
+                    stem = Path(f.path.name).stem.lower()
+                    # Files needing suffix stripping are the copies, not keepers.
+                    return (0 if stem == original else 1, len(str(f.path)), str(f.path))
+
+                keeper = min(subgroup, key=keeper_key)
+                for f in subgroup:
+                    if f is not keeper and str(f.path) not in protected:
+                        deletable.append(f.path)
+        return deletable
+
+    def _populate_name_lookalikes(self):
+        tree = self.tree_names
+        for item in tree.get_children():
+            tree.delete(item)
+        if self.result is None or not self.result.name_lookalikes:
+            self.lbl_names.configure(text="No copy-named look-alikes found. 🎉"
+                                     if self.result else "No scan yet.")
+            self.btn_delete_names.configure(state="disabled")
+            return
+        groups = self.result.name_lookalikes
+        n_ident = sum(1 for g in groups if g.verdict == "identical")
+        n_mixed = sum(1 for g in groups if g.verdict == "mixed")
+        deletable = self._lookalike_deletable()
+        self.lbl_names.configure(
+            text=f"{len(groups)} look-alike group(s) — {n_ident} identical by hash, "
+                 f"{n_mixed} mixed, {len(groups) - n_ident - n_mixed} different content "
+                 f"(names alone prove nothing!)")
+        self.btn_delete_names.configure(
+            state="normal" if deletable and not self._busy else "disabled",
+            text=f"Delete {len(deletable)} identical copies…" if deletable
+            else "Delete identical copies…")
+        stripe = 0
+        for gi, group in enumerate(groups, 1):
+            verdict = ("✔ Identical content — true duplicates" if group.verdict == "identical"
+                       else "◐ Mixed — some identical, some different" if group.verdict == "mixed"
+                       else "✘ Different content — check before deleting")
+            header = tree.insert("", "end", iid=f"ng{gi}",
+                                 values=(group.normalized_name, verdict,
+                                         f"{len(group.files)} files", "", ""),
+                                 tags=("group",))
+            for f in group.files:
+                stripe += 1
+                digest = group.hashes.get(str(f.path), "")
+                prot = self.result is not None and str(f.path) in self.result.protected
+                status = ("🛡 Protected" if prot else
+                          ("Identical content" if group.identical else "Different content"))
+                tags = ((("protected",) if prot else ("dupe",))
+                        + (("odd" if stripe % 2 else "even"),))
+                tree.insert(header, "end", iid=f"nf{stripe}",
+                            values=(f.path.name, str(f.path.parent), human_size(f.size),
+                                    (digest[:12] + "…" if digest else "— (size differs)"),
+                                    status), tags=tags)
+
+    def _delete_lookalike_identical(self):
+        paths = self._lookalike_deletable()
+        if not paths:
+            return
+        total = sum(p.stat().st_size for p in paths if p.exists())
+        if self.var_dry_run.get():
+            for p in paths:
+                self._log(f"[dry run] would delete identical look-alike copy: {p}")
+            self._messagebox.showinfo(
+                "Dry run",
+                f"Preview only — {len(paths)} provably-identical copies "
+                f"({human_size(total)}) would be deleted; the plain-named original "
+                "of each group is kept. Untick “Preview only” to really delete.")
+            return
+        if not self._messagebox.askyesno(
+                "Delete identical copies?",
+                f"Delete {len(paths)} files ({human_size(total)}) whose contents are "
+                "SHA-256-identical to a kept original?\n\n"
+                "On Windows they go to the Recycle Bin. Look-alikes with *different* "
+                "content are never touched by this button."):
+            return
+        self._set_busy(True)
+        self.cancel_event = threading.Event()
+
+        def worker():
+            deleted, errors = delete_files(paths, mode="recycle")
+            self.events.put(("op_done", lambda: self._after_delete_names(deleted, errors)))
+
+        threading.Thread(target=worker, daemon=True).start()
+        self._log(f"Deleting {len(paths)} identical look-alike copy/copies…")
+
+    def _after_delete_names(self, deleted, errors):
+        for p in deleted:
+            self._log(f"Deleted (Recycle Bin): {p}")
+        for e in errors:
+            self._log(f"  ! {e}")
+        self.lbl_status.configure(text=f"Deleted {len(deleted)} file(s)")
+        if self._messagebox.askyesno("Done", f"Deleted {len(deleted)} identical copy/copies."
+                                     + (f"\n{len(errors)} failed — see Log." if errors else "")
+                                     + "\nRescan to refresh the lists?"):
+            self._start_scan()
+        else:
+            self._set_busy(False)
 
     def _update_delete_button(self):
         n = len(self.selected_dupes)
@@ -3211,6 +3480,8 @@ def main(argv=None) -> int:
     parser.add_argument("--min-mb", type=float, default=0, help="Ignore files smaller than this (MB)")
     parser.add_argument("--hidden", action="store_true", help="Include hidden files/folders")
     parser.add_argument("--no-duplicates", action="store_true", help="Skip duplicate detection")
+    parser.add_argument("--no-name-lookalikes", action="store_true",
+                        help="Skip copy-name look-alike detection (e.g. 'image (1).jpg')")
     parser.add_argument("--no-empty", action="store_true", help="Skip empty folder tree detection")
     parser.add_argument("--delete-empty-trees", action="store_true",
                         help="Delete entire empty folder trees (needs --apply; default dry run)")

@@ -490,6 +490,71 @@ class TestSystemThreats(SieveCase):
         self.assertIsInstance(result, dict)
 
 
+class TestNameLookalikes(SieveCase):
+    def test_normalize_strips_only_copy_suffixes(self):
+        n = fs.normalize_name_for_duplicates
+        self.assertEqual(n("imageMe1 (1).jpg"), ("imageme1", ".jpg"))
+        self.assertEqual(n("imageMe1 (1) (2).jpg"), ("imageme1", ".jpg"))
+        self.assertEqual(n("report - Copy.pdf"), ("report", ".pdf"))
+        self.assertEqual(n("Copy of report.pdf"), ("report", ".pdf"))
+        self.assertEqual(n("song_copy.mp3"), ("song", ".mp3"))
+        self.assertEqual(n("archive.tar.gz"), ("archive", ".tar.gz"))
+        # Trailing digits are part of the name — different photos stay different.
+        self.assertEqual(n("photo1.jpg"), ("photo1", ".jpg"))
+        self.assertEqual(n("photo2.jpg"), ("photo2", ".jpg"))
+
+    def test_identical_copy_named_files_proven_by_hash(self):
+        self.write("Downloads/imageMe1.jpg", b"same-picture-bytes")
+        self.write("Downloads/imageMe1 (1).jpg", b"same-picture-bytes")
+        files = [fs.FileInfo(p, p.stat().st_size, p.stat().st_mtime)
+                 for p in (self.root / "Downloads").iterdir()]
+        groups = fs.detect_name_lookalikes(files)
+        self.assertEqual(len(groups), 1)
+        self.assertTrue(groups[0].identical)
+        self.assertEqual(groups[0].normalized_name, "imageme1.jpg")
+        self.assertEqual(len(groups[0].identical_subgroups()[0]), 2)
+
+    def test_lookalike_names_but_different_content(self):
+        self.write("a/photo.jpg", b"AAAA1111")
+        self.write("b/photo (1).jpg", b"BBBB2222")   # same size, different bytes
+        self.write("c/photo (2).jpg", b"short")      # different size again
+        r = fs.scan_root(self.root)
+        self.assertEqual(len(r.name_lookalikes), 1)
+        g = r.name_lookalikes[0]
+        self.assertEqual(g.verdict, "different")
+        self.assertFalse(g.identical)
+        # Not a duplicate group either — content differs, hashes prove it.
+        self.assertEqual(r.groups, [])
+
+    def test_mixed_group_some_identical_some_different(self):
+        self.write("Downloads/imageMe1.jpg", b"identical-photo-bytes")
+        self.write("Downloads/imageMe1 (1).jpg", b"identical-photo-bytes")
+        self.write("Pictures/imageMe1 (2).jpg", b"edited-different-crop")  # same length, diff bytes
+        r = fs.scan_root(self.root)
+        self.assertEqual(len(r.name_lookalikes), 1)
+        g = r.name_lookalikes[0]
+        self.assertEqual(g.verdict, "mixed")
+        subs = g.identical_subgroups()
+        self.assertEqual(len(subs), 1)
+        self.assertEqual(len(subs[0]), 2)
+
+    def test_unrelated_numbered_names_not_grouped(self):
+        self.write("photo1.jpg", b"one")
+        self.write("photo2.jpg", b"two")
+        self.write("photo10.jpg", b"ten")
+        r = fs.scan_root(self.root)
+        self.assertEqual(r.name_lookalikes, [])
+
+    def test_scan_integration_and_opt_out(self):
+        self.write("x/report.pdf", b"data")
+        self.write("y/report - Copy.pdf", b"data")
+        r = fs.scan_root(self.root)
+        self.assertEqual(len(r.name_lookalikes), 1)
+        self.assertTrue(r.name_lookalikes[0].identical)
+        r2 = fs.scan_root(self.root, find_name_lookalikes=False)
+        self.assertEqual(r2.name_lookalikes, [])
+
+
 class TestDelete(SieveCase):
     def test_permanent_delete(self):
         f = self.write("gone.txt", b"x")
