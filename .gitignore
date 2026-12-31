@@ -1,0 +1,7 @@
+__pycache__/
+*.py[cod]
+_Organized/
+.file-sieve-manifest-*.json
+report.json
+dupes.json
+*.log

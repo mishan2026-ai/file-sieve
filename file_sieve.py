@@ -1,0 +1,1819 @@
+#!/usr/bin/env python3
+"""
+File Sieve — lightweight duplicate finder + file organizer.
+
+Stdlib only. Run the GUI with no arguments, or use it as a CLI:
+
+    python file_sieve.py                       # GUI
+    python file_sieve.py C:\\Photos --json dupes.json
+    python file_sieve.py C:\\Downloads --organize --dest C:\\Sorted --dry-run
+    python file_sieve.py C:\\Downloads --organize --dest C:\\Sorted --apply
+
+Safety model
+------------
+* Duplicate detection is size -> partial-hash -> full SHA-256, so identical
+  bytes are required before anything is called a duplicate.
+* "Protected" files are never offered for moving/deleting while strict
+  protection is on (the default): executables/libraries, system folders,
+  dependency/VCS dirs (node_modules, .git, venv, ...), app bundles, and any
+  file living inside a folder that looks like an installed application or a
+  code project (an .exe next to .dlls, a *_Data folder, package.json + ...
+  Moving those files is how apps break, so Sieve leaves them alone and
+  explains why in the Protected tab.
+* Deletes go to the Recycle Bin on Windows (undoable).
+* Organizing writes a timestamped manifest so the last run can be undone.
+* Empty folder trees (subtrees with no files at all) are reported whole —
+  deleting one removes the entire tree bottom-up with rmdir only, after
+  re-verifying it is still empty. The scan root itself is never proposed.
+* Dry-run/preview is the default for organize plans and deletions.
+"""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import os
+import queue
+import shutil
+import sys
+import threading
+import time
+from collections import defaultdict
+from dataclasses import dataclass, field
+from datetime import datetime
+from pathlib import Path
+
+# --------------------------------------------------------------------------
+# Categorisation
+# --------------------------------------------------------------------------
+
+CATEGORIES: list[tuple[str, set[str]]] = [
+    ("Images", {".jpg", ".jpeg", ".png", ".gif", ".webp", ".bmp", ".svg", ".tif", ".tiff",
+                ".heic", ".heif", ".avif", ".ico", ".raw", ".cr2", ".nef", ".arw", ".dng"}),
+    ("PDFs", {".pdf"}),
+    ("ZIPs", {".zip", ".rar", ".7z", ".tar", ".gz", ".tgz", ".bz2", ".xz", ".lz4", ".iso",
+              ".dmg", ".cab", ".arj"}),
+    ("Audio", {".mp3", ".wav", ".flac", ".ogg", ".m4a", ".aac", ".opus", ".aiff", ".wma"}),
+    ("Video", {".mp4", ".mkv", ".avi", ".mov", ".wmv", ".webm", ".flv", ".m4v", ".mpg", ".mpeg"}),
+    ("Docs", {".doc", ".docx", ".txt", ".md", ".rtf", ".odt", ".pages", ".xls", ".xlsx", ".csv",
+              ".ods", ".ppt", ".pptx", ".odp", ".key", ".epub", ".mobi"}),
+    ("Code", {".py", ".js", ".ts", ".tsx", ".jsx", ".html", ".htm", ".css", ".java", ".c", ".h",
+              ".cpp", ".hpp", ".cs", ".rs", ".go", ".rb", ".php", ".sh", ".ps1", ".json", ".yaml",
+              ".yml", ".toml", ".xml", ".sql", ".vue", ".kt", ".swift"}),
+]
+EXT_TO_CATEGORY = {ext: name for name, exts in CATEGORIES for ext in exts}
+
+PROTECTED_EXTS = {
+    ".exe", ".dll", ".so", ".dylib", ".sys", ".drv", ".com", ".msi", ".ko", ".ocx",
+    ".scr", ".vxd", ".bat", ".cmd", ".jar", ".war", ".ear", ".app", ".deb", ".rpm",
+}
+# Dirs that are always app internals / dependencies / VCS — never sifted into.
+BLOCKED_PARTS = {
+    "node_modules", "__pycache__", ".git", ".svn", ".hg", ".venv", "venv", "env",
+    ".idea", ".tox", ".mypy_cache", ".pytest_cache", "$recycle.bin",
+    "system volume information", ".next", "target",  # rust/java build outputs
+}
+PROJECT_MARKERS = {
+    "package.json", "pyproject.toml", "setup.py", "setup.cfg", "go.mod", "cargo.toml",
+    "pom.xml", "build.gradle", "build.gradle.kts", "composer.json", "gemfile",
+    "requirements.txt", "dockerfile", "makefile", "cmakelists.txt",
+}
+PROTECTED_FILENAMES = {
+    "package-lock.json", "yarn.lock", "pnpm-lock.yaml", "poetry.lock", "cargo.lock",
+    "gemfile.lock", "composer.lock", ".env", "pyvenv.cfg",
+}
+SYSTEM_FIRST_PARTS = {
+    "windows", "winnt", "program files", "program files (x86)", "programdata",
+    "boot", "recovery", "usr", "bin", "sbin", "etc", "proc", "sys", "dev",
+    "system", "library", "applications",
+}
+
+
+def category_for(path: Path) -> str:
+    name = path.name.lower()
+    if name.endswith(".tar.gz"):
+        return "ZIPs"
+    return EXT_TO_CATEGORY.get(path.suffix.lower(), "Other")
+
+
+def extension_label(path: Path) -> str:
+    name = path.name.lower()
+    if name.endswith(".tar.gz"):
+        return "TAR.GZ"
+    suffix = path.suffix.lower().lstrip(".")
+    return suffix.upper() if suffix else "NO_EXT"
+
+
+def human_size(n: float) -> str:
+    for unit in ("B", "KB", "MB", "GB", "TB"):
+        if abs(n) < 1024 or unit == "TB":
+            return f"{n:.0f} {unit}" if unit == "B" else f"{n:.1f} {unit}"
+        n /= 1024
+    return f"{n:.1f} TB"
+
+
+# --------------------------------------------------------------------------
+# Protection heuristics — "don't break the app"
+# --------------------------------------------------------------------------
+
+def _key(p) -> str:
+    s = str(p)
+    return s.casefold() if os.name == "nt" else s
+
+
+def _is_system_path(path: Path) -> bool:
+    parts = [str(p).strip("\\/").lower() for p in path.absolute().parts]
+    # First real components after the anchor (C:\ or /).
+    head = [p for p in parts if p not in ("", ":")][:2]
+    if head and head[0] in SYSTEM_FIRST_PARTS:
+        return True
+    # Any clearly-system folder anywhere (e.g. a backed-up Windows tree).
+    return any(p in {"$recycle.bin", "system volume information", "recovery", "boot"}
+               for p in parts)
+
+
+class Protector:
+    """Decides whether moving/deleting a file could break something."""
+
+    def __init__(self, root: Path | None = None):
+        self.root = Path(root).absolute() if root else None
+        self._dir_cache: dict[str, str | None] = {}
+
+    # -- per-directory "is this an app/project folder?" detection ----------
+    def _dir_reason(self, directory: Path) -> str | None:
+        key = _key(directory)
+        if key in self._dir_cache:
+            return self._dir_cache[key]
+        reason = self._detect_app_dir(directory)
+        self._dir_cache[key] = reason
+        return reason
+
+    @staticmethod
+    def _detect_app_dir(directory: Path) -> str | None:
+        try:
+            names = os.listdir(directory)
+        except OSError:
+            return None
+        lower = {n.lower() for n in names}
+        name_set = {n.casefold() for n in names}
+        exes = [n for n in names if n.lower().endswith((".exe", ".app"))]
+        dlls = [n for n in names if n.lower().endswith((".dll", ".so", ".dylib"))]
+        dir_name = directory.name.lower()
+
+        # Unity build:  MyGame.exe + MyGame_Data\
+        if exes and any(n.lower().endswith("_data") for n in names):
+            return "Unity/application folder (executable + *_Data) — its files belong together"
+        # Electron:     App.exe + resources\app.asar
+        if exes and "resources" in lower and (directory / "resources" / "app.asar").exists():
+            return "Electron app folder — its files belong together"
+        # Portable/installed app sitting flat in this folder.
+        if exes and dlls:
+            return "Application folder (executable(s) alongside libraries) — moving files can break it"
+        # Folder named after the program inside it:  Spotify\Spotify.exe
+        if dir_name and any(Path(e).stem.lower() == dir_name for e in exes):
+            return "Application folder named after its program — its files belong together"
+        if "pyvenv.cfg" in lower:
+            return "Python virtual environment — imports break if files move"
+        if ".git" in lower:
+            return "Code repository (.git present) — moving files can break the project"
+        if lower & PROJECT_MARKERS:
+            marker = sorted(lower & PROJECT_MARKERS)[0]
+            return f"Code project folder ({marker} present) — moving files can break the project"
+        if any(n.lower().endswith((".sln", ".csproj", ".fsproj")) for n in names):
+            return "Visual Studio solution/project folder — moving files can break the project"
+        if "package.json" in lower and "node_modules" in lower:
+            return "Node application folder — its files belong together"
+        return None
+
+    def check(self, path: Path) -> str | None:
+        """Return a protection reason, or None if the file is safe to touch."""
+        p = Path(path)
+        low_parts = [str(x).lower() for x in p.absolute().parts]
+
+        if p.suffix.lower() in PROTECTED_EXTS:
+            return "Executable/library/installer file — programs need it where it is"
+        if p.name.lower() in PROTECTED_FILENAMES or p.suffix.lower() == ".lock":
+            return "App configuration/lock file — its program expects it here"
+        if any(part.endswith(".app") for part in low_parts):
+            return "Inside a macOS .app bundle — moving files breaks the app"
+        blocked = [part for part in low_parts if part in BLOCKED_PARTS]
+        if blocked:
+            return f"Inside '{blocked[0]}' (dependencies / VCS / cache internals)"
+        if _is_system_path(p):
+            return "System folder — Windows/macOS manages these files"
+
+        # File named after a sibling executable: MyApp.ini next to MyApp.exe
+        try:
+            siblings = os.listdir(p.parent)
+        except OSError:
+            siblings = []
+        stem = p.stem.lower()
+        if any(Path(s).stem.lower() == stem and s.lower().endswith((".exe", ".app"))
+               for s in siblings):
+            return "Data/config file named after its program — the program expects it beside the .exe"
+
+        # Walk ancestors up to (and including) the scan root.
+        cur = p.parent.absolute()
+        while True:
+            reason = self._dir_reason(cur)
+            if reason:
+                return reason
+            if self.root is not None and _key(cur) == _key(self.root):
+                break
+            if self.root is not None and _key(self.root) not in { _key(a) for a in cur.parents }:
+                break
+            if cur.parent == cur:
+                break
+            cur = cur.parent
+        return None
+
+
+# --------------------------------------------------------------------------
+# Scanning + duplicate detection
+# --------------------------------------------------------------------------
+
+class ScanCancelled(Exception):
+    pass
+
+
+@dataclass
+class FileInfo:
+    path: Path
+    size: int
+    mtime: float
+
+    @property
+    def category(self) -> str:
+        return category_for(self.path)
+
+
+@dataclass
+class DupGroup:
+    digest: str
+    size: int
+    files: list[FileInfo] = field(default_factory=list)
+
+    @property
+    def wasted(self) -> int:
+        return self.size * max(0, len(self.files) - 1)
+
+
+@dataclass
+class EmptyTree:
+    """A maximal subtree containing no files at all — only (nested) empty folders.
+
+    `path` is the topmost such folder; deleting the tree removes it and every
+    empty folder under it. The scan root itself is never proposed.
+    """
+    path: Path
+    folder_count: int = 1                 # folders in the tree, including `path`
+    protected_reason: str | None = None   # set when an app/project/system owns it
+
+    def __str__(self) -> str:
+        return str(self.path)
+
+
+@dataclass
+class ScanResult:
+    root: Path
+    files: list[FileInfo] = field(default_factory=list)
+    groups: list[DupGroup] = field(default_factory=list)
+    empty_trees: list[EmptyTree] = field(default_factory=list)
+    protected: dict[str, str] = field(default_factory=dict)  # str(path) -> reason
+    skipped_dirs: list[str] = field(default_factory=list)
+    errors: list[str] = field(default_factory=list)
+    elapsed: float = 0.0
+    cancelled: bool = False
+
+    @property
+    def total_size(self) -> int:
+        return sum(f.size for f in self.files)
+
+    @property
+    def wasted_size(self) -> int:
+        return sum(g.wasted for g in self.groups)
+
+    @property
+    def empty_folder_count(self) -> int:
+        return sum(t.folder_count for t in self.empty_trees)
+
+
+def _is_hidden(path: Path, name: str) -> bool:
+    if name.startswith(".") and name not in (".", ".."):
+        return True
+    try:  # Windows FILE_ATTRIBUTE_HIDDEN
+        return bool(getattr(path.stat(follow_symlinks=False), "st_file_attributes", 0) & 0x2)
+    except (AttributeError, OSError):
+        return False
+
+
+def _hash(path: Path, limit: int | None = None, tail: int = 0, errors: list[str] | None = None,
+          cancel: threading.Event | None = None) -> str | None:
+    h = hashlib.sha256()
+    try:
+        size = path.stat().st_size
+        with open(path, "rb") as fh:
+            if limit is None:
+                while True:
+                    if cancel is not None and cancel.is_set():
+                        raise ScanCancelled()
+                    chunk = fh.read(1024 * 256)
+                    if not chunk:
+                        break
+                    h.update(chunk)
+            else:
+                h.update(fh.read(limit))
+                if tail and size > limit:
+                    fh.seek(max(limit, size - tail))
+                    h.update(fh.read(tail))
+    except ScanCancelled:
+        raise
+    except OSError as exc:
+        if errors is not None:
+            errors.append(f"{path}: {exc}")
+        return None
+    return h.hexdigest()
+
+
+def _build_empty_trees(root_path: Path, all_dirs: list[Path], content_dirs: set[str],
+                       protector: Protector | None = None) -> list[EmptyTree]:
+    """Topmost file-less subtrees under `root_path` (the root itself excluded)."""
+    fileless = [d for d in all_dirs
+                if _key(d) != _key(root_path) and _key(d) not in content_dirs]
+    if not fileless:
+        return []
+    fileless_keys = {_key(d) for d in fileless}
+    # Parent -> visited-children map, for counting each tree's folders in O(n).
+    children: dict[str, list[Path]] = defaultdict(list)
+    seen = {_key(d) for d in all_dirs}
+    for d in all_dirs:
+        if _key(d.parent) in seen and _key(d) != _key(root_path):
+            children[_key(d.parent)].append(d)
+
+    def subtree_count(start: Path) -> int:
+        count, stack = 0, [start]
+        while stack:
+            count += 1
+            stack.extend(children.get(_key(stack.pop()), []))
+        return count
+
+    trees: list[EmptyTree] = []
+    for d in sorted(fileless, key=lambda p: str(p)):
+        if _key(d.parent) in fileless_keys:
+            continue  # nested inside a bigger empty tree — the topmost one represents it
+        reason = protector.check(d) if protector is not None else None
+        trees.append(EmptyTree(path=d, folder_count=subtree_count(d),
+                               protected_reason=reason))
+    return trees
+
+
+def scan_root(root: str | Path, *, min_size: int = 0, include_hidden: bool = False,
+              follow_symlinks: bool = False, find_duplicates: bool = True,
+              find_empty: bool = True,
+              compute_protection: bool = True,
+              exclude_dirs: set[str] | None = None,
+              progress=None, cancel: threading.Event | None = None) -> ScanResult:
+    """Recursively walk `root`, then find byte-identical files.
+
+    `progress(stage, done, total)` is called for UI updates.
+    Raises ScanCancelled if `cancel` is set.
+    """
+    root_path = Path(root).absolute()
+    result = ScanResult(root=root_path)
+    started = time.time()
+    excluded = {_key(Path(d).absolute()) for d in (exclude_dirs or set())}
+    protector = Protector(root_path) if compute_protection else None
+
+    def check_cancel():
+        if cancel is not None and cancel.is_set():
+            raise ScanCancelled()
+
+    def on_walk_error(err: OSError):
+        result.errors.append(str(err))
+
+    collected: list[FileInfo] = []
+    # Empty-tree bookkeeping: every visited dir, plus the set of dirs that
+    # have content (a file, or a pruned/skipped subdir) at or below them.
+    # A visited dir outside that set sits in a tree with no files at all.
+    all_dirs: list[Path] = []
+    content_dirs: set[str] = set()
+
+    def mark_content(directory: Path):
+        cur = directory.absolute()
+        while True:
+            content_dirs.add(_key(cur))
+            if _key(cur) == _key(root_path) or cur.parent == cur:
+                break
+            cur = cur.parent
+
+    try:
+        for dirpath, dirnames, filenames in os.walk(root_path, topdown=True,
+                                                    onerror=on_walk_error,
+                                                    followlinks=follow_symlinks):
+            check_cancel()
+            current = Path(dirpath)
+            all_dirs.append(current)
+            keep: list[str] = []
+            for d in dirnames:
+                full = current / d
+                if _key(full.absolute()) in excluded:
+                    result.skipped_dirs.append(str(full))
+                    mark_content(current)  # parent is not empty — it holds this dir
+                    continue
+                if not include_hidden and _is_hidden(full, d):
+                    result.skipped_dirs.append(str(full))
+                    mark_content(current)
+                    continue
+                # App-internal dirs are never worth sifting (and hashing
+                # node_modules/.git would crawl forever). Record + prune.
+                if compute_protection and d.lower() in BLOCKED_PARTS:
+                    result.skipped_dirs.append(str(full))
+                    mark_content(current)
+                    continue
+                if not follow_symlinks and full.is_symlink():
+                    result.skipped_dirs.append(str(full))
+                    mark_content(current)
+                    continue
+                keep.append(d)
+            dirnames[:] = keep
+
+            for name in filenames:
+                check_cancel()
+                full = current / name
+                mark_content(current)  # even skipped (hidden) files mean "not empty"
+                if not include_hidden and _is_hidden(full, name):
+                    continue
+                try:
+                    st = full.stat()  # follows symlinks for size/mtime
+                except OSError as exc:
+                    result.errors.append(f"{full}: {exc}")
+                    continue
+                collected.append(FileInfo(path=full, size=st.st_size, mtime=st.st_mtime))
+            if progress:
+                progress("Scanning folders", len(collected), len(collected))
+    except ScanCancelled:
+        result.files = collected
+        result.elapsed = time.time() - started
+        result.cancelled = True
+        raise
+
+    result.files = collected
+
+    if find_empty:
+        result.empty_trees = _build_empty_trees(root_path, all_dirs, content_dirs,
+                                                protector if compute_protection else None)
+
+    if protector is not None:
+        for f in collected:
+            check_cancel()
+            reason = protector.check(f.path)
+            if reason:
+                result.protected[str(f.path)] = reason
+
+    if find_duplicates:
+        by_size: dict[int, list[FileInfo]] = defaultdict(list)
+        for f in collected:
+            if f.size >= max(min_size, 0):
+                by_size[f.size].append(f)
+        candidates = {s: fs for s, fs in by_size.items() if len(fs) > 1}
+
+        # Stage 2: partial hash (head + tail) — cheaply splits most groups.
+        stage2: dict[tuple[int, str], list[FileInfo]] = defaultdict(list)
+        full_cache: dict[str, str] = {}
+        items = list(candidates.items())
+        for i, (size, files) in enumerate(items):
+            check_cancel()
+            for f in files:
+                if f.size == 0:
+                    digest = hashlib.sha256(b"").hexdigest()
+                elif f.size <= 256 * 1024:
+                    digest = _hash(f.path, errors=result.errors, cancel=cancel)
+                    if digest:
+                        full_cache[str(f.path)] = digest
+                else:
+                    digest = _hash(f.path, limit=65536, tail=65536,
+                                   errors=result.errors, cancel=cancel)
+                if digest:
+                    stage2[(size, digest)].append(f)
+            if progress:
+                progress("Comparing file contents (1/2)", i + 1, len(items))
+
+        # Stage 3: full SHA-256 for the survivors.
+        stage3: dict[tuple[int, str], list[FileInfo]] = defaultdict(list)
+        survivors = [fs for fs in stage2.values() if len(fs) > 1]
+        for i, files in enumerate(survivors):
+            check_cancel()
+            for f in files:
+                digest = full_cache.get(str(f.path)) or _hash(
+                    f.path, errors=result.errors, cancel=cancel)
+                if digest:
+                    stage3[(f.size, digest)].append(f)
+            if progress:
+                progress("Comparing file contents (2/2)", i + 1, len(survivors))
+
+        result.groups = [DupGroup(digest=d, size=s, files=sorted(fs, key=lambda x: str(x.path)))
+                         for (s, d), fs in stage3.items() if len(fs) > 1]
+        result.groups.sort(key=lambda g: (-g.wasted, -g.size))
+
+    result.elapsed = time.time() - started
+    return result
+
+
+def pick_keeper(files: list[FileInfo], strategy: str) -> FileInfo:
+    if strategy == "Oldest":
+        return min(files, key=lambda f: (f.mtime, len(str(f.path)), str(f.path)))
+    if strategy == "Shortest path":
+        return min(files, key=lambda f: (len(str(f.path)), str(f.path)))
+    # Default: Newest
+    return max(files, key=lambda f: (f.mtime, -len(str(f.path))))
+
+
+# --------------------------------------------------------------------------
+# Empty folder trees
+# --------------------------------------------------------------------------
+
+def delete_empty_trees(trees: list[EmptyTree | Path],
+                       progress=None, cancel: threading.Event | None = None
+                       ) -> tuple[list[Path], int, list[str]]:
+    """Delete whole empty trees, bottom-up, with `rmdir` only.
+
+    Each tree is re-verified immediately before deletion (a scan can be
+    stale): if anything — a file, a symlink, a new subfolder with content —
+    has appeared inside, that tree is skipped, never force-deleted. Folders
+    are removed with os.rmdir, deepest first, so a non-empty folder simply
+    fails instead of being emptied.
+
+    Returns (fully_deleted_trees, folders_removed, errors).
+    """
+    normalised: list[Path] = [t.path if isinstance(t, EmptyTree) else Path(t) for t in trees]
+    # Deepest / longest paths first so nested selections can't strand parents.
+    normalised.sort(key=lambda p: len(str(p)), reverse=True)
+    deleted: list[Path] = []
+    removed = 0
+    errors: list[str] = []
+
+    for idx, top in enumerate(normalised):
+        if cancel is not None and cancel.is_set():
+            raise ScanCancelled()
+        if not top.is_dir() or top.is_symlink():
+            errors.append(f"{top}: no longer a folder (skipped)")
+            continue
+
+        # Re-verify: walk the whole tree; any file or symlink = not empty.
+        offenders: list[str] = []
+        folders: list[Path] = []
+        for dirpath, dirnames, filenames in os.walk(top, topdown=False):
+            folders.append(Path(dirpath))
+            offenders.extend(str(Path(dirpath) / n) for n in filenames)
+            offenders.extend(str(Path(dirpath) / n) for n in dirnames
+                             if Path(dirpath, n).is_symlink())
+        if offenders:
+            errors.append(f"{top}: skipped — no longer empty (e.g. {offenders[0]})")
+            continue
+
+        all_gone = True
+        for folder in folders:  # bottom-up: children before their parents
+            try:
+                os.rmdir(folder)
+                removed += 1
+            except OSError as exc:
+                all_gone = False
+                errors.append(f"{folder}: {exc}")
+        if all_gone and not top.exists():
+            deleted.append(top)
+        elif not top.exists():
+            deleted.append(top)
+        if progress:
+            progress("Deleting empty trees", idx + 1, len(normalised))
+    return deleted, removed, errors
+
+
+# --------------------------------------------------------------------------
+# Organize planning / applying / undoing
+# --------------------------------------------------------------------------
+
+@dataclass
+class PlanEntry:
+    src: Path
+    dst: Path | None
+    category: str
+    status: str  # "Move" | "Skip"
+    reason: str = ""
+
+
+def _free_destination(dst: Path, used: set[str]) -> Path:
+    if _key(dst) not in used and not dst.exists():
+        return dst
+    stem, suffix, parent = dst.stem, dst.suffix, dst.parent
+    n = 1
+    while True:
+        candidate = parent / f"{stem} ({n}){suffix}"
+        if _key(candidate) not in used and not candidate.exists():
+            return candidate
+        n += 1
+
+
+def build_plan(files: list[FileInfo], dest_root: str | Path, mode: str = "category",
+               protected: dict[str, str] | None = None,
+               exclude_protected: bool = True) -> list[PlanEntry]:
+    protected = protected or {}
+    dest_root = Path(dest_root).absolute()
+    used: set[str] = set()
+    plan: list[PlanEntry] = []
+    for f in files:
+        src = f.path
+        if exclude_protected and str(src) in protected:
+            plan.append(PlanEntry(src, None, f.category, "Skip",
+                                  f"Protected — {protected[str(src)]}"))
+            continue
+        folder = category_for(src) if mode == "category" else extension_label(src)
+        dst = _free_destination(dest_root / folder / src.name, used)
+        if _key(dst) == _key(src.absolute()):
+            plan.append(PlanEntry(src, None, folder, "Skip", "Already in place"))
+            continue
+        used.add(_key(dst))
+        plan.append(PlanEntry(src, dst, folder, "Move"))
+    return plan
+
+
+def apply_plan(plan: list[PlanEntry], dest_root: str | Path,
+               progress=None, cancel: threading.Event | None = None) -> tuple[Path, list[PlanEntry], list[str]]:
+    """Move every 'Move' entry. Returns (manifest_path, results, errors)."""
+    dest_root = Path(dest_root).absolute()
+    dest_root.mkdir(parents=True, exist_ok=True)
+    moves: list[PlanEntry] = []
+    errors: list[str] = []
+    movable = [e for e in plan if e.status == "Move" and e.dst is not None]
+    for i, entry in enumerate(movable):
+        if cancel is not None and cancel.is_set():
+            raise ScanCancelled()
+        try:
+            entry.dst.parent.mkdir(parents=True, exist_ok=True)
+            shutil.move(str(entry.src), str(entry.dst))
+            moves.append(entry)
+        except OSError as exc:  # locked file, permission, path too long...
+            entry.status = "Skip"
+            entry.reason = f"Could not move: {exc}"
+            errors.append(f"{entry.src}: {exc}")
+        if progress:
+            progress("Moving files", i + 1, len(movable))
+
+    stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+    manifest = dest_root / f".file-sieve-manifest-{stamp}.json"
+    manifest.write_text(json.dumps(
+        {"created": datetime.now().isoformat(),
+         "moves": [{"src": str(m.src), "dst": str(m.dst), "category": m.category} for m in moves]},
+        indent=2), encoding="utf-8")
+    return manifest, moves, errors
+
+
+def undo_manifest(manifest_path: str | Path) -> tuple[int, list[str]]:
+    data = json.loads(Path(manifest_path).read_text(encoding="utf-8"))
+    restored, errors = 0, []
+    for move in reversed(data.get("moves", [])):
+        src, dst = Path(move["src"]), Path(move["dst"])
+        try:
+            if not dst.exists():
+                errors.append(f"Missing (already moved/deleted?): {dst}")
+                continue
+            if src.exists():
+                src = _free_destination(src, set())
+            src.parent.mkdir(parents=True, exist_ok=True)
+            shutil.move(str(dst), str(src))
+            restored += 1
+        except OSError as exc:
+            errors.append(f"{dst}: {exc}")
+    return restored, errors
+
+
+def latest_manifest(dest_root: str | Path) -> Path | None:
+    dest = Path(dest_root)
+    if not dest.is_dir():
+        return None
+    found = sorted(dest.glob(".file-sieve-manifest-*.json"))
+    return found[-1] if found else None
+
+
+# --------------------------------------------------------------------------
+# Deletion (Recycle Bin on Windows)
+# --------------------------------------------------------------------------
+
+def delete_files(paths: list[Path], mode: str = "recycle") -> tuple[list[Path], list[str]]:
+    """Returns (deleted, errors). mode: 'recycle' (Windows) or 'permanent'."""
+    deleted: list[Path] = []
+    errors: list[str] = []
+    if mode == "recycle" and os.name == "nt" and paths:
+        ok = _recycle_windows([str(p) for p in paths])
+        if ok:
+            return list(paths), []
+        # Fall through to per-file attempts so one locked file can't block all.
+    for p in paths:
+        try:
+            os.remove(p)
+            deleted.append(p)
+        except OSError as exc:
+            errors.append(f"{p}: {exc}")
+    return deleted, errors
+
+
+def _recycle_windows(paths: list[str]) -> bool:
+    import ctypes
+    from ctypes import wintypes
+
+    class SHFILEOPSTRUCTW(ctypes.Structure):
+        _fields_ = [("hwnd", wintypes.HWND), ("wFunc", wintypes.UINT),
+                    ("pFrom", wintypes.LPCWSTR), ("pTo", wintypes.LPCWSTR),
+                    ("fFlags", wintypes.UINT),
+                    ("fAnyOperationsAborted", wintypes.BOOL),
+                    ("hNameMappings", ctypes.c_void_p),
+                    ("lpszProgressTitle", wintypes.LPCWSTR)]
+
+    FO_DELETE, FOF_ALLOWUNDO = 0x0003, 0x0040
+    FOF_NOCONFIRMATION, FOF_SILENT, FOF_NOERRORUI = 0x0010, 0x0004, 0x0400
+    op = SHFILEOPSTRUCTW()
+    op.wFunc = FO_DELETE
+    op.pFrom = "\0".join(paths) + "\0\0"
+    op.fFlags = FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_SILENT | FOF_NOERRORUI
+    try:
+        result = ctypes.windll.shell32.SHFileOperationW(ctypes.byref(op))
+    except (AttributeError, OSError):
+        return False
+    return result == 0 and not op.fAnyOperationsAborted
+
+
+# --------------------------------------------------------------------------
+# CLI
+# --------------------------------------------------------------------------
+
+def run_cli(args: argparse.Namespace) -> int:
+    if not args.path:
+        print("error: give a root folder, e.g.  file_sieve.py C:\\Photos", file=sys.stderr)
+        return 2
+    root = Path(args.path).absolute()
+    if not root.is_dir():
+        print(f"Not a folder: {root}", file=sys.stderr)
+        return 2
+
+    min_size = int(args.min_mb * 1024 * 1024)
+    dest = Path(args.dest).absolute() if args.dest else root / "_Organized"
+    excl = {str(dest)} if _key(dest).startswith(_key(root)) else set()
+
+    def progress(stage, done, total):
+        if total:
+            print(f"\r{stage}: {done}/{total}", end="", flush=True)
+
+    protector = Protector(root) if not args.no_protect else None
+    try:
+        result = scan_root(root, min_size=min_size, include_hidden=args.hidden,
+                           find_duplicates=not args.no_duplicates,
+                           find_empty=not args.no_empty,
+                           compute_protection=protector is not None,
+                           exclude_dirs=excl, progress=progress)
+    except ScanCancelled:
+        print("\nCancelled.")
+        return 130
+    print()
+
+    n_dup_files = sum(len(g.files) for g in result.groups)
+    print(f"Scanned {len(result.files)} files ({human_size(result.total_size)}) "
+          f"under {root} in {result.elapsed:.1f}s")
+    print(f"Duplicate groups: {len(result.groups)} ({n_dup_files} files) — "
+          f"wasted space: {human_size(result.wasted_size)}")
+    print(f"Protected files (left alone): {len(result.protected)}")
+    print(f"Empty folder trees: {len(result.empty_trees)} "
+          f"({result.empty_folder_count} folders) — entire trees, no files inside")
+    for tree in result.empty_trees:
+        tag = f" [protected: {tree.protected_reason}]" if tree.protected_reason else ""
+        print(f"  empty tree ({tree.folder_count} folder(s)): {tree.path}{tag}")
+    for folder in result.skipped_dirs:
+        print(f"  skipped dir: {folder}")
+
+    if args.json:
+        payload = {
+            "root": str(root), "files_scanned": len(result.files),
+            "total_size": result.total_size, "elapsed_s": round(result.elapsed, 2),
+            "duplicate_groups": [
+                {"sha256": g.digest, "size": g.size, "wasted": g.wasted,
+                 "files": [str(f.path) for f in g.files]} for g in result.groups],
+            "empty_trees": [
+                {"path": str(t.path), "folder_count": t.folder_count,
+                 "protected_reason": t.protected_reason} for t in result.empty_trees],
+            "protected": result.protected, "errors": result.errors,
+        }
+        Path(args.json).write_text(json.dumps(payload, indent=2), encoding="utf-8")
+        print(f"Wrote {args.json}")
+
+    if args.delete_empty_trees:
+        selectable = [t for t in result.empty_trees
+                      if not t.protected_reason or args.no_protect]
+        skipped = len(result.empty_trees) - len(selectable)
+        print(f"\nDelete empty trees: {len(selectable)} tree(s) "
+              f"({sum(t.folder_count for t in selectable)} folders), {skipped} protected skipped")
+        if args.apply:
+            deleted, removed, errors = delete_empty_trees(selectable, progress=progress)
+            print(f"\nDeleted {len(deleted)} empty tree(s) — {removed} folders removed.")
+            for err in errors:
+                print(f"  ERROR {err}", file=sys.stderr)
+        else:
+            for tree in selectable:
+                print(f"  would delete empty tree ({tree.folder_count} folder(s)): {tree.path}")
+            print("\nDry run — re-run with --apply to actually delete them.")
+
+    if args.organize:
+        plan = build_plan(result.files, dest, mode=args.mode, protected=result.protected,
+                          exclude_protected=protector is not None)
+        movable = [e for e in plan if e.status == "Move"]
+        print(f"\nOrganize plan: {len(movable)} to move into {dest}, "
+              f"{len(plan) - len(movable)} skipped")
+        for e in movable[: args.limit or len(movable)]:
+            print(f"  {e.src} -> {e.dst}")
+        if args.apply:
+            manifest, moves, errors = apply_plan(plan, dest, progress=progress)
+            print(f"\nMoved {len(moves)} files. Manifest: {manifest}")
+            for err in errors:
+                print(f"  ERROR {err}", file=sys.stderr)
+        else:
+            print("\nDry run — re-run with --apply to actually move files.")
+    if args.undo:
+        manifest = latest_manifest(dest)
+        if not manifest:
+            print(f"No manifest found in {dest}")
+            return 1
+        restored, errors = undo_manifest(manifest)
+        print(f"Restored {restored} files from {manifest}")
+        for err in errors:
+            print(f"  ERROR {err}", file=sys.stderr)
+    return 0
+
+
+# --------------------------------------------------------------------------
+# GUI
+# --------------------------------------------------------------------------
+
+THEMES = {
+    "dark": {
+        "bg": "#141724", "surface": "#1d2133", "surface2": "#262b42",
+        "fg": "#eef1ff", "muted": "#9aa3bf", "accent": "#7c6cff",
+        "accent_fg": "#ffffff", "border": "#333a57",
+        "tree_bg": "#1a1e2e", "tree_fg": "#e6e9f5", "tree_alt": "#20263c",
+        "heading_bg": "#262b42", "heading_fg": "#cfd6f2",
+        "sel_bg": "#7c6cff", "sel_fg": "#ffffff",
+        "good": "#4ade80", "warn": "#fbbf24", "bad": "#f87171",
+    },
+    "light": {
+        "bg": "#eef0f7", "surface": "#ffffff", "surface2": "#e6e9f5",
+        "fg": "#171a26", "muted": "#5b647c", "accent": "#6457e8",
+        "accent_fg": "#ffffff", "border": "#d3d8ea",
+        "tree_bg": "#ffffff", "tree_fg": "#23273a", "tree_alt": "#f2f4fb",
+        "heading_bg": "#e6e9f5", "heading_fg": "#3a4060",
+        "sel_bg": "#6457e8", "sel_fg": "#ffffff",
+        "good": "#16a34a", "warn": "#b45309", "bad": "#dc2626",
+    },
+}
+
+
+class FileSieveApp:
+    def __init__(self, root):
+        import tkinter as tk
+        from tkinter import ttk
+
+        self.tk = tk
+        self.ttk = ttk
+        self.root = root
+        root.title("File Sieve — duplicate finder & organizer")
+        root.geometry("1180x800")
+        root.minsize(940, 640)
+
+        self.theme_name = "dark"
+        self.events: queue.Queue = queue.Queue()
+        self.cancel_event = threading.Event()
+        self.worker: threading.Thread | None = None
+        self.result: ScanResult | None = None
+        self.plan: list[PlanEntry] = []
+        self.selected_dupes: set[str] = set()
+        self.selected_empty: set[str] = set()
+        self.keeper_paths: set[str] = set()
+        self.last_manifest: Path | None = None
+        self._item_file: dict[str, FileInfo] = {}
+        self._item_empty: dict[str, EmptyTree] = {}
+        self._busy = False
+
+        tkv = self.tk
+
+        self.var_root = tkv.StringVar()
+        self.var_min_mb = tkv.IntVar(value=0)
+        self.var_keeper = tkv.StringVar(value="Newest")
+        self.var_dest = tkv.StringVar()
+        self.var_mode = tkv.StringVar(value="By category")
+        self.var_find_dupes = tkv.BooleanVar(value=True)
+        self.var_find_empty = tkv.BooleanVar(value=True)
+        self.var_protect = tkv.BooleanVar(value=True)
+        self.var_hidden = tkv.BooleanVar(value=False)
+        self.var_organize = tkv.BooleanVar(value=True)
+        self.var_dry_run = tkv.BooleanVar(value=True)
+
+        self._build_ui()
+        self._apply_theme()
+        self.root.after(120, self._poll_events)
+        self._log("Pick a folder and press  Sift files  to begin. "
+                  "Nothing is moved or deleted until you say so — and app/system files are protected.")
+
+    # ------------------------------------------------------------- theme
+    def _apply_theme(self):
+        c = THEMES[self.theme_name]
+        ttk = self.ttk
+        style = ttk.Style(self.root)
+        try:
+            style.theme_use("clam")
+        except Exception:
+            pass
+        style.configure(".", background=c["bg"], foreground=c["fg"],
+                        fieldbackground=c["surface"], bordercolor=c["border"],
+                        lightcolor=c["border"], darkcolor=c["border"],
+                        font=("Segoe UI", 10))
+        style.configure("TFrame", background=c["bg"])
+        style.configure("Surface.TFrame", background=c["surface"])
+        style.configure("Header.TFrame", background=c["surface2"])
+        style.configure("TLabel", background=c["bg"], foreground=c["fg"])
+        style.configure("Surface.TLabel", background=c["surface"], foreground=c["fg"])
+        style.configure("Muted.TLabel", background=c["surface"], foreground=c["muted"])
+        style.configure("Title.TLabel", background=c["surface2"], foreground=c["fg"],
+                        font=("Segoe UI", 18, "bold"))
+        style.configure("Subtitle.TLabel", background=c["surface2"], foreground=c["muted"],
+                        font=("Segoe UI", 10))
+        style.configure("TCheckbutton", background=c["surface"], foreground=c["fg"])
+        style.configure("TEntry", fieldbackground=c["surface2"], foreground=c["fg"],
+                        insertcolor=c["fg"], padding=5)
+        style.configure("TCombobox", fieldbackground=c["surface2"], foreground=c["fg"], padding=4)
+        style.configure("TButton", background=c["surface2"], foreground=c["fg"],
+                        bordercolor=c["border"], padding=(10, 5), font=("Segoe UI", 10))
+        style.map("TButton", background=[("active", c["accent"]), ("disabled", c["surface2"])],
+                  foreground=[("active", c["accent_fg"]), ("disabled", c["muted"])])
+        style.configure("Accent.TButton", background=c["accent"], foreground=c["accent_fg"],
+                        bordercolor=c["accent"], font=("Segoe UI", 10, "bold"), padding=(14, 6))
+        style.map("Accent.TButton", background=[("active", c["surface2"]), ("disabled", c["muted"])],
+                  foreground=[("active", c["fg"]), ("disabled", c["surface"])])
+        style.configure("Danger.TButton", background=c["bad"], foreground="#ffffff",
+                        bordercolor=c["bad"], font=("Segoe UI", 10, "bold"), padding=(12, 6))
+        style.map("Danger.TButton", background=[("active", c["surface2"]), ("disabled", c["muted"])],
+                  foreground=[("active", c["bad"]), ("disabled", c["surface"])])
+        style.configure("TNotebook", background=c["bg"], borderwidth=0)
+        style.configure("TNotebook.Tab", background=c["surface2"], foreground=c["muted"],
+                        padding=(16, 7), font=("Segoe UI", 10, "bold"))
+        style.map("TNotebook.Tab", background=[("selected", c["accent"])],
+                  foreground=[("selected", c["accent_fg"])])
+        style.configure("Treeview", background=c["tree_bg"], foreground=c["tree_fg"],
+                        fieldbackground=c["tree_bg"], bordercolor=c["border"],
+                        rowheight=26, font=("Segoe UI", 10))
+        style.map("Treeview", background=[("selected", c["sel_bg"])],
+                  foreground=[("selected", c["sel_fg"])])
+        style.configure("Treeview.Heading", background=c["heading_bg"], foreground=c["heading_fg"],
+                        font=("Segoe UI", 10, "bold"), padding=(6, 5))
+        style.map("Treeview.Heading", background=[("active", c["surface2"])])
+        style.configure("TProgressbar", background=c["accent"], troughcolor=c["surface2"],
+                        bordercolor=c["border"])
+        style.configure("TScrollbar", background=c["surface2"], troughcolor=c["surface"],
+                        bordercolor=c["border"], arrowcolor=c["fg"])
+        style.configure("TSLabelframe", background=c["surface"], foreground=c["fg"])
+        style.configure("TSLabelframe.Label", background=c["surface"], foreground=c["muted"],
+                        font=("Segoe UI", 9, "bold"))
+
+        # Plain tk widgets follow their stored role.
+        def walk(w):
+            role = getattr(w, "_role", None)
+            if role == "log":
+                w.configure(bg=c["surface"], fg=c["tree_fg"], insertbackground=c["fg"],
+                            selectbackground=c["sel_bg"], selectforeground=c["sel_fg"])
+            elif role == "header":
+                try:  # ttk frames take their colour from the style, not -bg
+                    w.configure(bg=c["surface2"])
+                except self.tk.TclError:
+                    pass
+            for child in w.winfo_children():
+                walk(child)
+        walk(self.root)
+        self.root.configure(bg=c["bg"])
+        if hasattr(self, "btn_theme"):
+            self.btn_theme.configure(text="☀  Light" if self.theme_name == "dark" else "🌙  Dark")
+
+        # Tree row tags (keeper / protected / alternate stripe / group header)
+        for tree in getattr(self, "_trees", []):
+            tree.tag_configure("keeper", foreground=c["good"], font=("Segoe UI", 10, "bold"))
+            tree.tag_configure("dupe", foreground=c["tree_fg"])
+            tree.tag_configure("protected", foreground=c["muted"], font=("Segoe UI", 10, "italic"))
+            tree.tag_configure("group", foreground=c["heading_fg"], font=("Segoe UI", 10, "bold"))
+            tree.tag_configure("odd", background=c["tree_alt"])
+            tree.tag_configure("even", background=c["tree_bg"])
+
+    def _toggle_theme(self):
+        self.theme_name = "light" if self.theme_name == "dark" else "dark"
+        self._apply_theme()
+
+    # ------------------------------------------------------------- layout
+    def _build_ui(self):
+        tk, ttk = self.tk, self.ttk
+        self._trees: list = []
+        outer = ttk.Frame(self.root, padding=14)
+        outer.pack(fill="both", expand=True)
+
+        # Header -----------------------------------------------------
+        header = ttk.Frame(outer, style="Header.TFrame", padding=(16, 12))
+        header.pack(fill="x")
+        header._role = "header"
+        left = ttk.Frame(header, style="Header.TFrame")
+        left._role = "header"
+        left.pack(side="left", fill="x", expand=True)
+        title = ttk.Label(left, text="◈  FILE SIEVE", style="Title.TLabel")
+        title.pack(anchor="w")
+        subtitle = ttk.Label(left, style="Subtitle.TLabel",
+                             text="Find duplicates  •  tidy files by type  •  never break your apps")
+        subtitle.pack(anchor="w", pady=(2, 0))
+        self.btn_theme = ttk.Button(header, text="☀  Light", command=self._toggle_theme)
+        self.btn_theme.pack(side="right")
+
+        # Controls card ----------------------------------------------
+        from tkinter import filedialog, messagebox  # noqa: F401  (used in handlers)
+        self._filedialog = filedialog
+        self._messagebox = messagebox
+
+        card = ttk.Frame(outer, style="Surface.TFrame", padding=14)
+        card.pack(fill="x", pady=(12, 0))
+
+        row1 = ttk.Frame(card, style="Surface.TFrame")
+        row1.pack(fill="x")
+        ttk.Label(row1, text="Root folder", style="Surface.TLabel").pack(side="left")
+        self.entry_root = ttk.Entry(row1, textvariable=self.var_root)
+        self.entry_root.pack(side="left", fill="x", expand=True, padx=8)
+        ttk.Button(row1, text="Browse…", command=self._browse_root).pack(side="left", padx=(0, 8))
+        self.btn_scan = ttk.Button(row1, text="▶  Sift files", style="Accent.TButton",
+                                   command=self._start_scan)
+        self.btn_scan.pack(side="left")
+        self.btn_cancel = ttk.Button(row1, text="Cancel", command=self._cancel, state="disabled")
+        self.btn_cancel.pack(side="left", padx=(8, 0))
+
+        prog_row = ttk.Frame(card, style="Surface.TFrame")
+        prog_row.pack(fill="x", pady=(10, 0))
+        self.progress = ttk.Progressbar(prog_row, mode="determinate", maximum=100)
+        self.progress.pack(side="left", fill="x", expand=True)
+        self.lbl_status = ttk.Label(prog_row, text="Idle", style="Muted.TLabel")
+        self.lbl_status.pack(side="left", padx=(10, 0))
+        self.lbl_stats = ttk.Label(card, text="", style="Muted.TLabel")
+        self.lbl_stats.pack(anchor="w", pady=(6, 0))
+
+        opts = ttk.LabelFrame(card, text="OPTIONS", padding=10)
+        opts.pack(fill="x", pady=(10, 0))
+
+        def check(parent, text, var, col, row, tooltip=None):
+            cb = ttk.Checkbutton(parent, text=text, variable=var)
+            cb.grid(row=row, column=col, sticky="w", padx=(0, 18), pady=3)
+            return cb
+
+        check(opts, "Find duplicate files", self.var_find_dupes, 0, 0)
+        check(opts, "🛡 Protect apps & system files (recommended)", self.var_protect, 1, 0)
+        check(opts, "Include hidden files/folders", self.var_hidden, 2, 0)
+        check(opts, "Build organize-by-type plan after scan", self.var_organize, 0, 1)
+        check(opts, "Preview only (dry run — applies nothing)", self.var_dry_run, 1, 1)
+        check(opts, "Find empty folder trees", self.var_find_empty, 2, 1)
+
+        lab = ttk.Label(opts, text="Keep:", style="Surface.TLabel")
+        lab.grid(row=2, column=0, sticky="e", pady=3)
+        combo = ttk.Combobox(opts, textvariable=self.var_keeper, state="readonly", width=13,
+                             values=["Newest", "Oldest", "Shortest path"])
+        combo.grid(row=2, column=1, sticky="w", pady=3)
+        combo.bind("<<ComboboxSelected>>", lambda _e: self._refresh_after_scan(rebuild=False))
+
+        lab2 = ttk.Label(opts, text="Ignore smaller than (MB):", style="Surface.TLabel")
+        lab2.grid(row=2, column=2, sticky="w", padx=(6, 4), pady=3)
+        spin = ttk.Spinbox(opts, from_=0, to=10240, increment=1,
+                           textvariable=self.var_min_mb, width=7)
+        spin.grid(row=2, column=2, sticky="e", pady=3)
+
+        lab3 = ttk.Label(opts, text="Organize into:", style="Surface.TLabel")
+        lab3.grid(row=3, column=0, sticky="e", pady=3)
+        dest_row = ttk.Frame(opts, style="Surface.TFrame")
+        dest_row.grid(row=3, column=1, columnspan=2, sticky="we", pady=3)
+        self.entry_dest = ttk.Entry(dest_row, textvariable=self.var_dest)
+        self.entry_dest.pack(side="left", fill="x", expand=True)
+        ttk.Label(dest_row, text="(blank = <root>\\_Organized)", style="Muted.TLabel").pack(side="left", padx=6)
+        ttk.Button(dest_row, text="Browse…", command=self._browse_dest).pack(side="left")
+        lab4 = ttk.Label(opts, text="Sort folders by:", style="Surface.TLabel")
+        lab4.grid(row=4, column=0, sticky="e", pady=3)
+        mode_combo = ttk.Combobox(opts, textvariable=self.var_mode, state="readonly", width=16,
+                                  values=["By category", "By extension"])
+        mode_combo.grid(row=4, column=1, sticky="w", pady=3)
+        mode_combo.bind("<<ComboboxSelected>>", lambda _e: self._refresh_after_scan(rebuild=True))
+        for c in range(3):
+            opts.grid_columnconfigure(c, weight=1)
+
+        # Notebook -----------------------------------------------------
+        self.notebook = ttk.Notebook(outer)
+        self.notebook.pack(fill="both", expand=True, pady=(12, 0))
+
+        # --- Duplicates tab
+        tab_dupes = ttk.Frame(self.notebook, style="Surface.TFrame", padding=10)
+        self.notebook.add(tab_dupes, text="Duplicates")
+        bar = ttk.Frame(tab_dupes, style="Surface.TFrame")
+        bar.pack(fill="x", pady=(0, 8))
+        self.lbl_dupes = ttk.Label(bar, text="No scan yet.", style="Muted.TLabel")
+        self.lbl_dupes.pack(side="left")
+        ttk.Button(bar, text="Select all duplicates", command=self._select_all_dupes).pack(side="right", padx=(6, 0))
+        ttk.Button(bar, text="Select none", command=self._select_none).pack(side="right", padx=(6, 0))
+        self.btn_delete = ttk.Button(bar, text="Delete selected…", style="Danger.TButton",
+                                     command=self._delete_selected, state="disabled")
+        self.btn_delete.pack(side="right")
+        self.tree_dupes = self._make_tree(tab_dupes,
+            [("sel", "✓", 38), ("name", "File", 300), ("folder", "Folder", 360),
+             ("size", "Size", 95), ("modified", "Modified", 150), ("status", "Status", 150)],
+            height=14)
+        self.tree_dupes.bind("<Double-1>", self._toggle_dupe_row)
+
+        # --- Organize tab
+        tab_org = ttk.Frame(self.notebook, style="Surface.TFrame", padding=10)
+        self.notebook.add(tab_org, text="Organize by type")
+        bar2 = ttk.Frame(tab_org, style="Surface.TFrame")
+        bar2.pack(fill="x", pady=(0, 8))
+        self.lbl_org = ttk.Label(bar2, text="No plan yet — run a scan first.",
+                                 style="Muted.TLabel")
+        self.lbl_org.pack(side="left")
+        ttk.Button(bar2, text="Undo last organize", command=self._undo).pack(side="right", padx=(6, 0))
+        self.btn_apply_org = ttk.Button(bar2, text="Apply plan…", style="Accent.TButton",
+                                        command=self._apply_org, state="disabled")
+        self.btn_apply_org.pack(side="right")
+        ttk.Button(bar2, text="Rebuild plan", command=lambda: self._refresh_after_scan(rebuild=True)).pack(side="right", padx=(6, 0))
+        self.tree_org = self._make_tree(tab_org,
+            [("cat", "Folder", 130), ("name", "File", 300), ("dest", "Destination", 430),
+             ("status", "Status", 220)], height=14)
+
+        # --- Empty folder trees tab
+        tab_empty = ttk.Frame(self.notebook, style="Surface.TFrame", padding=10)
+        self.notebook.add(tab_empty, text="Empty folders")
+        bar_e = ttk.Frame(tab_empty, style="Surface.TFrame")
+        bar_e.pack(fill="x", pady=(0, 8))
+        self.lbl_empty = ttk.Label(bar_e, text="No scan yet.", style="Muted.TLabel")
+        self.lbl_empty.pack(side="left")
+        ttk.Button(bar_e, text="Select all trees", command=self._select_all_empty).pack(side="right", padx=(6, 0))
+        ttk.Button(bar_e, text="Select none", command=self._select_none_empty).pack(side="right", padx=(6, 0))
+        self.btn_delete_empty = ttk.Button(bar_e, text="Delete selected trees…", style="Danger.TButton",
+                                           command=self._delete_selected_empty, state="disabled")
+        self.btn_delete_empty.pack(side="right")
+        self.tree_empty = self._make_tree(tab_empty,
+            [("sel", "✓", 38), ("name", "Empty tree (top folder)", 320), ("folder", "Parent folder", 380),
+             ("count", "Folders", 90), ("status", "Status", 240)], height=14)
+        self.tree_empty.bind("<Double-1>", self._toggle_empty_row)
+
+        # --- Protected tab
+        tab_prot = ttk.Frame(self.notebook, style="Surface.TFrame", padding=10)
+        self.notebook.add(tab_prot, text="🛡 Protected")
+        bar3 = ttk.Frame(tab_prot, style="Surface.TFrame")
+        bar3.pack(fill="x", pady=(0, 8))
+        self.lbl_prot = ttk.Label(
+            bar3, style="Muted.TLabel",
+            text="Files Sieve refused to touch — they belong to an app, a project, or the OS.")
+        self.lbl_prot.pack(side="left")
+        self.tree_prot = self._make_tree(tab_prot,
+            [("name", "File", 380), ("reason", "Why it is protected", 640)], height=14)
+
+        # --- Log tab
+        tab_log = ttk.Frame(self.notebook, style="Surface.TFrame", padding=10)
+        self.notebook.add(tab_log, text="Log")
+        self.txt_log = tk.Text(tab_log, wrap="word", relief="flat", borderwidth=0,
+                               font=("Consolas", 10), padx=10, pady=10)
+        self.txt_log._role = "log"
+        self.txt_log.pack(side="left", fill="both", expand=True)
+        scroll = ttk.Scrollbar(tab_log, command=self.txt_log.yview)
+        scroll.pack(side="right", fill="y")
+        self.txt_log.configure(yscrollcommand=scroll.set)
+
+    def _make_tree(self, parent, columns, height=12):
+        ttk = self.ttk
+        frame = ttk.Frame(parent, style="Surface.TFrame")
+        frame.pack(fill="both", expand=True)
+        cols = [c for c, _, _ in columns]
+        tree = ttk.Treeview(frame, columns=cols, show="headings", height=height,
+                            selectmode="browse")
+        for name, title, width in columns:
+            anchor = "center" if name in ("sel", "size") else "w"
+            tree.heading(name, text=title)
+            tree.column(name, width=width, minwidth=60, anchor=anchor, stretch=name not in ("sel", "size"))
+        vsb = ttk.Scrollbar(frame, orient="vertical", command=tree.yview)
+        tree.configure(yscrollcommand=vsb.set)
+        tree.pack(side="left", fill="both", expand=True)
+        vsb.pack(side="right", fill="y")
+        self._trees.append(tree)
+        return tree
+
+    # ------------------------------------------------------------- helpers
+    def _log(self, msg: str):
+        self.txt_log.insert("end", msg + "\n")
+        self.txt_log.see("end")
+
+    def _set_busy(self, busy: bool):
+        self._busy = busy
+        self.btn_scan.configure(state="disabled" if busy else "normal")
+        self.btn_cancel.configure(state="normal" if busy else "disabled")
+        for w in (self.entry_root,):
+            w.configure(state="disabled" if busy else "normal")
+
+    def _dest_root(self) -> Path | None:
+        typed = self.var_dest.get().strip()
+        if typed:
+            return Path(typed).absolute()
+        root = self.var_root.get().strip()
+        return (Path(root).absolute() / "_Organized") if root else None
+
+    def _browse_root(self):
+        chosen = self._filedialog.askdirectory(title="Choose the root folder to sift")
+        if chosen:
+            self.var_root.set(chosen)
+
+    def _browse_dest(self):
+        chosen = self._filedialog.askdirectory(title="Choose where organized folders go")
+        if chosen:
+            self.var_dest.set(chosen)
+
+    def _cancel(self):
+        self.cancel_event.set()
+        self._log("Cancelling…")
+
+    # ------------------------------------------------------------- scan
+    def _start_scan(self):
+        root = self.var_root.get().strip()
+        if not root or not Path(root).is_dir():
+            self._messagebox.showwarning("Pick a folder",
+                                         "Choose a root folder that exists first.")
+            return
+        self.cancel_event = threading.Event()
+        self._set_busy(True)
+        self.progress.configure(value=0)
+        self.lbl_stats.configure(text="")
+        self._clear_trees()
+
+        dest = self._dest_root()
+        exclude = {str(dest)} if dest and _key(dest).startswith(_key(Path(root).absolute())) else set()
+        opts = dict(min_size=int(self.var_min_mb.get() or 0) * 1024 * 1024,
+                    include_hidden=self.var_hidden.get(),
+                    find_duplicates=self.var_find_dupes.get(),
+                    find_empty=self.var_find_empty.get(),
+                    compute_protection=self.var_protect.get(),
+                    exclude_dirs=exclude)
+
+        def worker():
+            def progress(stage, done, total):
+                pct = int(done * 100 / total) if total else 0
+                self.events.put(("progress", stage, pct))
+            try:
+                result = scan_root(root, progress=progress, cancel=self.cancel_event, **opts)
+                self.events.put(("scan_done", result))
+            except ScanCancelled:
+                self.events.put(("scan_cancelled", None))
+            except Exception as exc:  # surface, don't crash silently
+                self.events.put(("error", f"{type(exc).__name__}: {exc}"))
+
+        self.worker = threading.Thread(target=worker, daemon=True)
+        self.worker.start()
+        self._log(f"Sifting {root} …")
+
+    def _poll_events(self):
+        try:
+            while True:
+                event = self.events.get_nowait()
+                kind = event[0]
+                if kind == "progress":
+                    _, stage, pct = event
+                    self.progress.configure(value=pct)
+                    self.lbl_status.configure(text=f"{stage} — {pct}%")
+                elif kind == "scan_done":
+                    self._set_busy(False)
+                    self.progress.configure(value=100)
+                    self.lbl_status.configure(text="Done")
+                    self.result = event[1]
+                    self._show_result()
+                elif kind == "scan_cancelled":
+                    self._set_busy(False)
+                    self.lbl_status.configure(text="Cancelled")
+                    self._log("Scan cancelled.")
+                elif kind == "op_done":
+                    self._set_busy(False)
+                    _, fn = event
+                    fn()
+                elif kind == "error":
+                    self._set_busy(False)
+                    self.lbl_status.configure(text="Error")
+                    self._log(f"ERROR: {event[1]}")
+                    self._messagebox.showerror("Something went wrong", event[1])
+        except queue.Empty:
+            pass
+        self.root.after(120, self._poll_events)
+
+    def _clear_trees(self):
+        for tree in self._trees:
+            for item in tree.get_children():
+                tree.delete(item)
+        self._item_file.clear()
+        self._item_empty.clear()
+        self.selected_dupes.clear()
+        self.selected_empty.clear()
+        self.keeper_paths.clear()
+        self.plan = []
+        self.btn_delete.configure(state="disabled")
+        self.btn_delete_empty.configure(state="disabled")
+        self.btn_apply_org.configure(state="disabled")
+
+    def _show_result(self):
+        r = self.result
+        if r is None:
+            return
+        n_dup = sum(len(g.files) for g in r.groups)
+        self.lbl_stats.configure(
+            text=f"{len(r.files)} files  •  {human_size(r.total_size)}  •  "
+                 f"{len(r.groups)} duplicate groups ({n_dup} files, wasted {human_size(r.wasted_size)})  •  "
+                 f"{len(r.empty_trees)} empty trees ({r.empty_folder_count} folders)  •  "
+                 f"{len(r.protected)} protected  •  {r.elapsed:.1f}s")
+        self.lbl_dupes.configure(
+            text=f"{len(r.groups)} groups  •  recoverable: "
+                 f"{human_size(r.wasted_size)} (minus protected copies)" if r.groups
+            else "No duplicates found. 🎉")
+        self._log(f"Scan complete: {len(r.files)} files, {len(r.groups)} duplicate groups, "
+                  f"{len(r.empty_trees)} empty trees ({r.empty_folder_count} folders), "
+                  f"{len(r.protected)} protected, {len(r.errors)} errors in {r.elapsed:.1f}s")
+        for err in r.errors[:20]:
+            self._log(f"  ! {err}")
+        for d in r.skipped_dirs[:20]:
+            self._log(f"  skipped (app internals / hidden): {d}")
+        if r.skipped_dirs:
+            self._log(f"  …and {max(0, len(r.skipped_dirs) - 20)} more skipped folders")
+
+        self._populate_duplicates()
+        self._populate_empty()
+        self._populate_protected()
+        if self.var_organize.get():
+            self._refresh_after_scan(rebuild=True)
+        else:
+            self.lbl_org.configure(text="Organize is off — tick “Build organize-by-type plan” and rescan, "
+                                        "or press Rebuild plan.")
+            self._plan_to_tree()
+
+    def _refresh_after_scan(self, rebuild: bool):
+        if self.result is None:
+            return
+        if rebuild:
+            dest = self._dest_root()
+            if dest:
+                mode = "extension" if self.var_mode.get() == "By extension" else "category"
+                self.plan = build_plan(self.result.files, dest, mode=mode,
+                                       protected=self.result.protected,
+                                       exclude_protected=self.var_protect.get())
+        self._populate_duplicates()
+        self._plan_to_tree()
+
+    # ------------------------------------------------------------- duplicates UI
+    def _populate_duplicates(self):
+        tree = self.tree_dupes
+        for item in tree.get_children():
+            tree.delete(item)
+        self._item_file.clear()
+        self.selected_dupes.clear()
+        self.keeper_paths.clear()
+        if self.result is None or not self.result.groups:
+            self.btn_delete.configure(state="disabled")
+            return
+        protected = self.result.protected
+        strategy = self.var_keeper.get()
+        stripe = 0
+        for gi, group in enumerate(self.result.groups, 1):
+            header = tree.insert("", "end", iid=f"g{gi}",
+                                 values=("", f"Group {gi} — {len(group.files)} copies",
+                                         f"{human_size(group.size)} each · wasted {human_size(group.wasted)}",
+                                         human_size(group.size), "", ""),
+                                 tags=("group",))
+            keeper = pick_keeper(group.files, strategy)
+            self.keeper_paths.add(str(keeper.path))
+            ordered = [keeper] + sorted((f for f in group.files if f is not keeper),
+                                        key=lambda f: str(f.path))
+            for f in ordered:
+                stripe += 1
+                is_keeper = f is keeper
+                is_prot = str(f.path) in protected
+                if is_keeper:
+                    status, check, tags = "★ KEEP", "🔒", ("keeper",)
+                elif is_prot:
+                    status, check, tags = "🛡 Protected", "—", ("protected",)
+                else:
+                    status, check, tags = "Duplicate", "☑", ("dupe",)
+                    self.selected_dupes.add(str(f.path))
+                tags = tags + (("odd" if stripe % 2 else "even"),)
+                when = datetime.fromtimestamp(f.mtime).strftime("%Y-%m-%d %H:%M")
+                iid = f"f{stripe}"
+                self._item_file[iid] = f
+                tree.insert(header, "end", iid=iid,
+                            values=(check, f.path.name, str(f.path.parent),
+                                    human_size(f.size), when, status), tags=tags)
+        self._update_delete_button()
+
+    def _update_delete_button(self):
+        n = len(self.selected_dupes)
+        size = 0
+        if self.result:
+            by_path = {str(f.path): f.size for g in self.result.groups for f in g.files}
+            size = sum(by_path.get(p, 0) for p in self.selected_dupes)
+        self.btn_delete.configure(state="normal" if n and not self._busy else "disabled")
+        self.btn_delete.configure(text=f"Delete {n} selected ({human_size(size)})…"
+                                  if n else "Delete selected…", )
+
+    def _toggle_dupe_row(self, _event=None):
+        tree = self.tree_dupes
+        sel = tree.selection()
+        if not sel:
+            return
+        iid = sel[0]
+        f = self._item_file.get(iid)
+        if f is None:
+            return  # group header
+        path = str(f.path)
+        if path in self.keeper_paths:
+            self._log(f"That is the keeper copy — pick a different “Keep” strategy or it stays.")
+            return
+        if self.result and path in self.result.protected:
+            self._log(f"🛡 {f.path.name} is protected: {self.result.protected[path]}")
+            return
+        if path in self.selected_dupes:
+            self.selected_dupes.discard(path)
+            check = "☐"
+        else:
+            self.selected_dupes.add(path)
+            check = "☑"
+        vals = list(tree.item(iid, "values"))
+        vals[0] = check
+        tree.item(iid, values=vals)
+        self._update_delete_button()
+
+    def _select_all_dupes(self):
+        if not self.result:
+            return
+        for iid, f in self._item_file.items():
+            path = str(f.path)
+            if path not in self.keeper_paths and path not in self.result.protected:
+                self._sync_check(iid, True)
+                self.selected_dupes.add(path)
+            else:
+                self._sync_check(iid, False) if path not in self.keeper_paths else None
+        self._update_delete_button()
+
+    def _select_none(self):
+        for iid in self._item_file:
+            self._sync_check(iid, False, keep_marker=True)
+        self.selected_dupes.clear()
+        self._update_delete_button()
+
+    def _sync_check(self, iid, checked: bool, keep_marker: bool = False):
+        f = self._item_file[iid]
+        vals = list(self.tree_dupes.item(iid, "values"))
+        path = str(f.path)
+        if path in self.keeper_paths:
+            vals[0] = "🔒"
+        elif self.result and path in self.result.protected:
+            vals[0] = "—"
+        else:
+            vals[0] = "☑" if checked else "☐"
+        self.tree_dupes.item(iid, values=vals)
+
+    def _delete_selected(self):
+        if not self.selected_dupes or self.result is None:
+            return
+        paths = [Path(p) for p in self.selected_dupes]
+        total = sum(p.stat().st_size for p in paths if p.exists())
+        if self.var_dry_run.get():
+            for p in paths:
+                self._log(f"[dry run] would delete: {p}")
+            self._messagebox.showinfo("Dry run",
+                                      f"Preview only — {len(paths)} files ({human_size(total)}) "
+                                      "would be deleted. Untick “Preview only” to really delete.")
+            return
+        if not self._messagebox.askyesno(
+                "Delete duplicates?",
+                f"Delete {len(paths)} duplicate files ({human_size(total)})?\n\n"
+                "On Windows they go to the Recycle Bin, so you can restore them. "
+                "The kept copy of each group stays put."):
+            return
+        self._set_busy(True)
+        self.cancel_event = threading.Event()
+
+        def worker():
+            def progress(stage, done, total_):
+                self.events.put(("progress", stage, int(done * 100 / total_) if total_ else 0))
+            deleted, errors = delete_files(paths, mode="recycle")
+            for p in deleted:
+                progress("Deleted", deleted.index(p) + 1, len(paths))
+            self.events.put(("op_done", lambda: self._after_delete(deleted, errors)))
+
+        threading.Thread(target=worker, daemon=True).start()
+        self._log(f"Deleting {len(paths)} duplicate file(s)…")
+
+    def _after_delete(self, deleted, errors):
+        for p in deleted:
+            self._log(f"Deleted (Recycle Bin): {p}")
+        for e in errors:
+            self._log(f"  ! {e}")
+        self.lbl_status.configure(text=f"Deleted {len(deleted)} file(s)")
+        if self._messagebox.askyesno("Done", f"Deleted {len(deleted)} file(s)."
+                                     + (f"\n{len(errors)} could not be deleted (see Log)." if errors else "")
+                                     + "\nRescan to refresh the lists?"):
+            self._start_scan()
+        else:
+            self._set_busy(False)
+
+    # ------------------------------------------------------------- organize UI
+    def _plan_to_tree(self):
+        tree = self.tree_org
+        for item in tree.get_children():
+            tree.delete(item)
+        movable = [e for e in self.plan if e.status == "Move"]
+        dest = self._dest_root()
+        self.lbl_org.configure(
+            text=f"{len(movable)} file(s) to move into {dest}  •  "
+                 f"{len(self.plan) - len(movable)} skipped (protected / already in place)")
+        self.btn_apply_org.configure(state="normal" if movable and not self._busy else "disabled")
+        stripe = 0
+        for e in self.plan:
+            stripe += 1
+            tags = (("odd" if stripe % 2 else "even"),) if e.status == "Move" else (("protected",),)
+            status = "Move" if e.status == "Move" else f"Skip — {e.reason}"
+            tree.insert("", "end",
+                        values=(e.category, e.src.name,
+                                str(e.dst) if e.dst else str(e.src), status), tags=tags)
+
+    def _apply_org(self):
+        if not self.plan:
+            return
+        dest = self._dest_root()
+        movable = [e for e in self.plan if e.status == "Move"]
+        if self.var_dry_run.get():
+            for e in movable:
+                self._log(f"[dry run] would move: {e.src} -> {e.dst}")
+            self._messagebox.showinfo("Dry run",
+                                      f"Preview only — {len(movable)} files would move into {dest}.\n"
+                                      "Untick “Preview only” to really move them.")
+            return
+        if not self._messagebox.askyesno(
+                "Apply organize plan?",
+                f"Move {len(movable)} files into category folders under:\n{dest}\n\n"
+                "Protected app/system files are skipped. An undo manifest is saved, "
+                "and existing files are never overwritten (duplicates get “ (1)”, “ (2)” …)."):
+            return
+        self._set_busy(True)
+        self.cancel_event = threading.Event()
+        plan = list(self.plan)
+
+        def worker():
+            def progress(stage, done, total):
+                self.events.put(("progress", stage, int(done * 100 / total) if total else 0))
+            try:
+                manifest, moves, errors = apply_plan(plan, dest, progress=progress,
+                                                     cancel=self.cancel_event)
+                self.events.put(("op_done", lambda: self._after_organize(manifest, moves, errors)))
+            except ScanCancelled:
+                self.events.put(("op_done", lambda: self._log("Organize cancelled.")))
+            except Exception as exc:
+                self.events.put(("error", f"{type(exc).__name__}: {exc}"))
+
+        threading.Thread(target=worker, daemon=True).start()
+        self._log(f"Moving {len(movable)} file(s) into {dest} …")
+
+    def _after_organize(self, manifest, moves, errors):
+        self.last_manifest = Path(manifest)
+        for m in moves:
+            self._log(f"Moved: {m.src} -> {m.dst}")
+        for e in errors:
+            self._log(f"  ! {e}")
+        self.lbl_status.configure(text=f"Moved {len(moves)} file(s)")
+        self._messagebox.showinfo("Done",
+                                  f"Moved {len(moves)} file(s) into {self._dest_root()}."
+                                  + (f"\n{len(errors)} failed — see Log." if errors else "")
+                                  + f"\nUndo manifest:\n{manifest}")
+        if self._messagebox.askyesno("Rescan?", "Rescan the root folder to refresh the lists?"):
+            self._start_scan()
+        else:
+            self._set_busy(False)
+
+    def _undo(self):
+        dest = self._dest_root()
+        manifest = self.last_manifest or (latest_manifest(dest) if dest else None)
+        if not manifest or not Path(manifest).exists():
+            self._messagebox.showinfo("Nothing to undo",
+                                      "No organize manifest found for this destination yet.")
+            return
+        if not self._messagebox.askyesno("Undo organize?",
+                                         f"Move everything back according to:\n{manifest}?"):
+            return
+        restored, errors = undo_manifest(manifest)
+        self._log(f"Undo: restored {restored} file(s) from {manifest}")
+        for e in errors:
+            self._log(f"  ! {e}")
+        self._messagebox.showinfo("Undo done", f"Restored {restored} file(s)."
+                                  + (f"\n{len(errors)} problems — see Log." if errors else ""))
+        if self.result is not None and self._messagebox.askyesno("Rescan?", "Rescan now?"):
+            self._start_scan()
+
+    # ------------------------------------------------------------- empty trees UI
+    def _populate_empty(self):
+        tree = self.tree_empty
+        for item in tree.get_children():
+            tree.delete(item)
+        self._item_empty.clear()
+        self.selected_empty.clear()
+        if self.result is None or not self.result.empty_trees:
+            self.lbl_empty.configure(
+                text="No empty folder trees found. 🎉" if self.result
+                else "No scan yet.")
+            self.btn_delete_empty.configure(state="disabled")
+            return
+        trees = self.result.empty_trees
+        self.lbl_empty.configure(
+            text=f"{len(trees)} empty tree(s)  •  {self.result.empty_folder_count} folders total  •  "
+                 "each row is a whole tree — deleting it removes every empty folder inside it")
+        stripe = 0
+        for tree_obj in trees:
+            stripe += 1
+            prot = tree_obj.protected_reason is not None
+            if prot:
+                check, status = "—", f"🛡 Protected — {tree_obj.protected_reason}"
+                tags = ("protected",)
+            else:
+                check, status = "☑", "Empty tree — safe to delete"
+                tags = ("dupe",)
+                self.selected_empty.add(str(tree_obj.path))
+            tags = tags + (("odd" if stripe % 2 else "even"),)
+            iid = f"e{stripe}"
+            self._item_empty[iid] = tree_obj
+            tree.insert("", "end", iid=iid,
+                        values=(check, tree_obj.path.name or str(tree_obj.path),
+                                str(tree_obj.path.parent), tree_obj.folder_count, status),
+                        tags=tags)
+        self._update_empty_button()
+
+    def _update_empty_button(self):
+        n = len(self.selected_empty)
+        folders = sum(t.folder_count for t in self._item_empty.values()
+                      if str(t.path) in self.selected_empty)
+        self.btn_delete_empty.configure(state="normal" if n and not self._busy else "disabled")
+        self.btn_delete_empty.configure(
+            text=f"Delete {n} tree(s) ({folders} folders)…" if n else "Delete selected trees…")
+
+    def _sync_empty_check(self, iid, checked=None):
+        tree_obj = self._item_empty[iid]
+        vals = list(self.tree_empty.item(iid, "values"))
+        if tree_obj.protected_reason:
+            vals[0] = "—"
+        else:
+            on = checked if checked is not None else (str(tree_obj.path) in self.selected_empty)
+            vals[0] = "☑" if on else "☐"
+        self.tree_empty.item(iid, values=vals)
+
+    def _toggle_empty_row(self, _event=None):
+        sel = self.tree_empty.selection()
+        if not sel:
+            return
+        tree_obj = self._item_empty.get(sel[0])
+        if tree_obj is None:
+            return
+        if tree_obj.protected_reason:
+            self._log(f"🛡 {tree_obj.path} is protected: {tree_obj.protected_reason}")
+            return
+        path = str(tree_obj.path)
+        if path in self.selected_empty:
+            self.selected_empty.discard(path)
+        else:
+            self.selected_empty.add(path)
+        self._sync_empty_check(sel[0])
+        self._update_empty_button()
+
+    def _select_all_empty(self):
+        for iid, tree_obj in self._item_empty.items():
+            if not tree_obj.protected_reason:
+                self.selected_empty.add(str(tree_obj.path))
+                self._sync_empty_check(iid, True)
+        self._update_empty_button()
+
+    def _select_none_empty(self):
+        self.selected_empty.clear()
+        for iid in self._item_empty:
+            self._sync_empty_check(iid, False)
+        self._update_empty_button()
+
+    def _delete_selected_empty(self):
+        if not self.selected_empty or self.result is None:
+            return
+        chosen = [t for t in self.result.empty_trees if str(t.path) in self.selected_empty]
+        folders = sum(t.folder_count for t in chosen)
+        if self.var_dry_run.get():
+            for t in chosen:
+                self._log(f"[dry run] would delete empty tree ({t.folder_count} folder(s)): {t.path}")
+            self._messagebox.showinfo(
+                "Dry run",
+                f"Preview only — {len(chosen)} empty tree(s) ({folders} folders) would be deleted. "
+                "Untick “Preview only” to really delete them.")
+            return
+        if not self._messagebox.askyesno(
+                "Delete empty trees?",
+                f"Delete {len(chosen)} empty folder tree(s) — {folders} folders in total?\n\n"
+                "These trees contain no files at all. Each tree is re-checked right before "
+                "deletion, folders are removed deepest-first with rmdir only (never files), "
+                "and the folder you picked as root is never deleted.\n\n"
+                "Note: folder deletion is permanent (empty folders can't go to the Recycle Bin)."):
+            return
+        self._set_busy(True)
+        self.cancel_event = threading.Event()
+
+        def worker():
+            def progress(stage, done, total):
+                self.events.put(("progress", stage, int(done * 100 / total) if total else 0))
+            try:
+                deleted, removed, errors = delete_empty_trees(
+                    chosen, progress=progress, cancel=self.cancel_event)
+                self.events.put(("op_done", lambda: self._after_delete_empty(deleted, removed, errors)))
+            except ScanCancelled:
+                self.events.put(("op_done", lambda: self._log("Empty-tree deletion cancelled.")))
+            except Exception as exc:
+                self.events.put(("error", f"{type(exc).__name__}: {exc}"))
+
+        threading.Thread(target=worker, daemon=True).start()
+        self._log(f"Deleting {len(chosen)} empty tree(s) ({folders} folders)…")
+
+    def _after_delete_empty(self, deleted, removed, errors):
+        for p in deleted:
+            self._log(f"Deleted empty tree: {p}")
+        for e in errors:
+            self._log(f"  ! {e}")
+        self.lbl_status.configure(text=f"Deleted {len(deleted)} empty tree(s) — {removed} folders")
+        if self._messagebox.askyesno("Done", f"Deleted {len(deleted)} empty tree(s) "
+                                     f"({removed} folders)."
+                                     + (f"\n{len(errors)} problem(s) — see Log." if errors else "")
+                                     + "\nRescan to refresh the lists?"):
+            self._start_scan()
+        else:
+            self._set_busy(False)
+
+    # ------------------------------------------------------------- protected UI
+    def _populate_protected(self):
+        tree = self.tree_prot
+        for item in tree.get_children():
+            tree.delete(item)
+        if not self.result:
+            return
+        prot_empty = [t for t in self.result.empty_trees if t.protected_reason]
+        self.lbl_prot.configure(
+            text=f"{len(self.result.protected)} protected file(s)"
+                 + (f" + {len(prot_empty)} protected empty tree(s)" if prot_empty else "")
+                 + " — Sieve will not move or delete these"
+                 + ("" if self.var_protect.get() else "  (protection is currently OFF — override active!)"))
+        stripe = 0
+        for path, reason in sorted(self.result.protected.items()):
+            tree.insert("", "end", values=(path, reason),
+                        tags=((("odd" if stripe % 2 else "even")), "protected"))
+            stripe += 1
+        for t in prot_empty:
+            tree.insert("", "end", values=(f"{t.path}  (empty tree, {t.folder_count} folder(s))",
+                                           t.protected_reason),
+                        tags=((("odd" if stripe % 2 else "even")), "protected"))
+            stripe += 1
+        # Folders pruned as app internals are worth a footnote in the log.
+        if self.result.skipped_dirs:
+            self._log(f"Note: {len(self.result.skipped_dirs)} app-internal/hidden folder(s) were pruned from the scan.")
+
+
+def main(argv=None) -> int:
+    parser = argparse.ArgumentParser(
+        prog="file-sieve",
+        description="File Sieve — find duplicates and organize files by type, without breaking apps.")
+    parser.add_argument("path", nargs="?", help="Root folder (omit to launch the GUI)")
+    parser.add_argument("--json", metavar="FILE", help="Write a JSON report of the scan")
+    parser.add_argument("--min-mb", type=float, default=0, help="Ignore files smaller than this (MB)")
+    parser.add_argument("--hidden", action="store_true", help="Include hidden files/folders")
+    parser.add_argument("--no-duplicates", action="store_true", help="Skip duplicate detection")
+    parser.add_argument("--no-empty", action="store_true", help="Skip empty folder tree detection")
+    parser.add_argument("--delete-empty-trees", action="store_true",
+                        help="Delete entire empty folder trees (needs --apply; default dry run)")
+    parser.add_argument("--no-protect", action="store_true",
+                        help="DANGEROUS: do not protect app/system files")
+    parser.add_argument("--organize", action="store_true", help="Build an organize-by-type plan")
+    parser.add_argument("--dest", metavar="DIR", help="Organize destination (default: <root>/_Organized)")
+    parser.add_argument("--mode", choices=["category", "extension"], default="category",
+                        help="Organize folders by category (default) or by extension")
+    parser.add_argument("--apply", action="store_true", help="Actually move files (default: dry run)")
+    parser.add_argument("--limit", type=int, default=0, help="Only print this many plan entries")
+    parser.add_argument("--undo", action="store_true", help="Undo the last organize run into --dest")
+    args = parser.parse_args(argv)
+
+    if args.path or args.organize or args.undo or args.delete_empty_trees:
+        return run_cli(args)
+
+    import tkinter as tk
+    root = tk.Tk()
+    FileSieveApp(root)
+    root.mainloop()
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -1,0 +1,257 @@
+import json
+import tempfile
+import unittest
+from pathlib import Path
+
+import file_sieve as fs
+
+
+class SieveCase(unittest.TestCase):
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self._tmp.name)
+
+    def tearDown(self):
+        self._tmp.cleanup()
+
+    def write(self, rel, data=b"data"):
+        p = self.root / rel
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_bytes(data)
+        return p
+
+
+class TestDuplicates(SieveCase):
+    def test_finds_byte_identical_across_folders(self):
+        self.write("a/photo.jpg", b"same-bytes" * 100)
+        self.write("b/copy of photo.jpg", b"same-bytes" * 100)
+        self.write("c/other.jpg", b"different!" * 100)
+        self.write("a/unique.txt", b"lonely")
+
+        r = fs.scan_root(self.root)
+        self.assertEqual(len(r.groups), 1)
+        self.assertEqual(len(r.groups[0].files), 2)
+        self.assertTrue(all(f.path.name.endswith("photo.jpg") for f in r.groups[0].files))
+
+    def test_same_size_different_content_not_duplicate(self):
+        self.write("x.bin", b"A" * 5000)
+        self.write("y.bin", b"B" * 5000)
+        r = fs.scan_root(self.root)
+        self.assertEqual(r.groups, [])
+
+    def test_large_files_use_full_hash_not_just_head(self):
+        # Same size, same head+tail, different middle -> NOT duplicates.
+        head, tail = b"H" * 70_000, b"T" * 70_000
+        self.write("big1.dat", head + b"M1" * 1000 + tail)
+        self.write("big2.dat", head + b"M2" * 1000 + tail)
+        r = fs.scan_root(self.root)
+        self.assertEqual(r.groups, [])
+
+    def test_zero_byte_files_group_but_min_size_filters(self):
+        self.write("e1.txt", b"")
+        self.write("e2.txt", b"")
+        self.assertEqual(len(fs.scan_root(self.root).groups), 1)
+        self.assertEqual(fs.scan_root(self.root, min_size=1).groups, [])
+
+    def test_keeper_strategies(self):
+        import os, time
+        old = self.write("old.txt", b"dup")
+        new = self.write("sub/newer.txt", b"dup")
+        os.utime(old, (1_000_000, 1_000_000))
+        os.utime(new, (2_000_000, 2_000_000))
+        files = [fs.FileInfo(old, 3, old.stat().st_mtime),
+                 fs.FileInfo(new, 3, new.stat().st_mtime)]
+        self.assertEqual(fs.pick_keeper(files, "Newest").path, new)
+        self.assertEqual(fs.pick_keeper(files, "Oldest").path, old)
+        self.assertEqual(fs.pick_keeper(files, "Shortest path").path, old)
+
+
+class TestProtection(SieveCase):
+    def test_executables_and_libraries_protected(self):
+        exe = self.write("Downloads/setup.exe", b"MZ")
+        dll = self.write("Downloads/helper.dll", b"x")
+        p = fs.Protector(self.root)
+        self.assertIsNotNone(p.check(exe))
+        self.assertIsNotNone(p.check(dll))
+
+    def test_installed_app_folder_protected(self):
+        # MyApp\MyApp.exe + MyApp.dll + a data file belonging to the app
+        self.write("MyApp/MyApp.exe", b"MZ")
+        self.write("MyApp/MyApp.dll", b"x")
+        data = self.write("MyApp/settings.ini", b"[x]")
+        p = fs.Protector(self.root)
+        self.assertIn("Application folder", p.check(data))
+
+    def test_random_file_beside_a_lone_installer_is_not_protected(self):
+        self.write("Downloads/setup.exe", b"MZ")
+        photo = self.write("Downloads/holiday.jpg", b"jpg")
+        p = fs.Protector(self.root / "Downloads")
+        self.assertIsNone(p.check(photo))
+
+    def test_dependency_and_vcs_dirs_protected_and_pruned(self):
+        self.write("proj/node_modules/react/index.js", b"js")
+        self.write("proj/.git/config", b"git")
+        self.write("proj/index.js", b"js")
+        r = fs.scan_root(self.root)
+        scanned = {f.path.name for f in r.files}
+        self.assertIn("index.js", scanned)          # app source (project -> protected, still listed)
+        self.assertTrue(any("node_modules" in d for d in r.skipped_dirs))
+
+    def test_project_folder_protected(self):
+        self.write("proj/package.json", b"{}")
+        src = self.write("proj/src/logo.png", b"png")
+        p = fs.Protector(self.root)
+        self.assertIsNotNone(p.check(src))
+
+    def test_system_path_protected(self):
+        fake = self.root / "Windows" / "System32" / "kernel32.dll"
+        fake.parent.mkdir(parents=True)
+        fake.write_bytes(b"x")
+        # outside scan root, so check directly:
+        p = fs.Protector(self.root)
+        self.assertIsNotNone(p.check(fake))
+
+
+class TestOrganize(SieveCase):
+    def test_categories(self):
+        self.assertEqual(fs.category_for(Path("a.pdf")), "PDFs")
+        self.assertEqual(fs.category_for(Path("a.ZIP")), "ZIPs")
+        self.assertEqual(fs.category_for(Path("a.tar.gz")), "ZIPs")
+        self.assertEqual(fs.category_for(Path("pic.PNG")), "Images")
+        self.assertEqual(fs.category_for(Path("notes.docx")), "Docs")
+        self.assertEqual(fs.category_for(Path("song.mp3")), "Audio")
+        self.assertEqual(fs.category_for(Path("mystery.xyz")), "Other")
+
+    def test_plan_skips_protected_and_never_overwrites(self):
+        keep = self.write("a/report.pdf", b"1")
+        dupe_name = self.write("b/report.pdf", b"2")
+        app_bat = self.write("tool/run.bat", b"echo hi")
+        dest = self.root / "_Organized"
+        dest.mkdir()
+        (dest / "PDFs").mkdir()
+        (dest / "PDFs" / "report.pdf").write_bytes(b"existing")
+
+        files = [fs.FileInfo(f, f.stat().st_size, f.stat().st_mtime)
+                 for f in (keep, dupe_name, app_bat)]
+        protected = {str(app_bat): "script"}
+        plan = fs.build_plan(files, dest, protected=protected)
+        by_src = {str(e.src): e for e in plan}
+        self.assertEqual(by_src[str(app_bat)].status, "Skip")
+        dsts = {str(e.dst) for e in plan if e.dst}
+        self.assertEqual(len(dsts), 2)
+        self.assertTrue(any("report (1).pdf" in d for d in dsts))
+        self.assertTrue(any("report (2).pdf" in d for d in dsts))
+
+    def test_apply_and_undo_roundtrip(self):
+        pic = self.write("messy/pic.png", b"pngdata")
+        doc = self.write("messy/readme.txt", b"text")
+        dest = self.root / "Sorted"
+        files = [fs.FileInfo(f, f.stat().st_size, f.stat().st_mtime) for f in (pic, doc)]
+        plan = fs.build_plan(files, dest)
+        manifest, moves, errors = fs.apply_plan(plan, dest)
+        self.assertEqual(errors, [])
+        self.assertEqual(len(moves), 2)
+        self.assertTrue((dest / "Images" / "pic.png").exists())
+        self.assertTrue((dest / "Docs" / "readme.txt").exists())
+        self.assertTrue(manifest.exists())
+        self.assertIsNotNone(fs.latest_manifest(dest))
+
+        restored, errors = fs.undo_manifest(manifest)
+        self.assertEqual(restored, 2)
+        self.assertEqual(errors, [])
+        self.assertTrue(pic.exists() and doc.exists())
+        self.assertFalse((dest / "Images" / "pic.png").exists())
+
+
+class TestEmptyTrees(SieveCase):
+    def mkdirs(self, *rels):
+        for rel in rels:
+            (self.root / rel).mkdir(parents=True, exist_ok=True)
+
+    def test_nested_empty_tree_reported_as_one_maximal_tree(self):
+        self.mkdirs("A/B/C", "E")
+        self.write("D/file.txt", b"x")
+        r = fs.scan_root(self.root)
+        by_path = {str(t.path): t for t in r.empty_trees}
+        self.assertEqual(len(r.empty_trees), 2)
+        self.assertEqual(by_path[str(self.root / "A")].folder_count, 3)  # A, B, C
+        self.assertEqual(by_path[str(self.root / "E")].folder_count, 1)
+        self.assertEqual(r.empty_folder_count, 4)
+        self.assertNotIn(str(self.root), by_path)  # root itself never proposed
+
+    def test_empty_branch_beside_file_branch(self):
+        self.mkdirs("X/empty1/empty2")
+        self.write("X/file.txt", b"x")
+        r = fs.scan_root(self.root)
+        self.assertEqual(len(r.empty_trees), 1)
+        self.assertEqual(r.empty_trees[0].path, self.root / "X" / "empty1")
+        self.assertEqual(r.empty_trees[0].folder_count, 2)
+
+    def test_gitkeep_and_hidden_files_make_folder_non_empty(self):
+        self.mkdirs("keep", "hider")
+        self.write("keep/.gitkeep", b"")
+        self.write("hider/.secret", b"x")  # hidden file: skipped from scan, still content
+        r = fs.scan_root(self.root)
+        self.assertEqual(r.empty_trees, [])
+
+    def test_folder_holding_only_pruned_app_internals_is_not_empty(self):
+        self.mkdirs("onlynm/node_modules/pkg")
+        r = fs.scan_root(self.root)
+        self.assertEqual(r.empty_trees, [])
+
+    def test_empty_root_yields_nothing_and_find_empty_off(self):
+        r = fs.scan_root(self.root)  # completely empty root
+        self.assertEqual(r.empty_trees, [])
+        self.mkdirs("A/B")
+        r2 = fs.scan_root(self.root, find_empty=False)
+        self.assertEqual(r2.empty_trees, [])
+
+    def test_protected_empty_trees_inside_project_and_app(self):
+        self.write("proj/package.json", b"{}")
+        self.mkdirs("proj/assets/empty")
+        self.write("MyApp/MyApp.exe", b"MZ")
+        self.write("MyApp/MyApp.dll", b"x")
+        self.mkdirs("MyApp/cache/tmp")
+        r = fs.scan_root(self.root)
+        by_path = {t.path.name: t for t in r.empty_trees}
+        self.assertIsNotNone(by_path["assets"].protected_reason)
+        self.assertIn("project", by_path["assets"].protected_reason.lower())
+        self.assertIsNotNone(by_path["cache"].protected_reason)
+        self.assertEqual(by_path["cache"].folder_count, 2)
+
+    def test_delete_entire_empty_tree_bottom_up(self):
+        self.mkdirs("A/B/C", "E")
+        self.write("D/file.txt", b"x")
+        r = fs.scan_root(self.root)
+        deleted, removed, errors = fs.delete_empty_trees(r.empty_trees)
+        self.assertEqual(errors, [])
+        self.assertEqual(removed, 4)
+        self.assertEqual({str(p) for p in deleted},
+                         {str(self.root / "A"), str(self.root / "E")})
+        self.assertFalse((self.root / "A").exists())
+        self.assertFalse((self.root / "E").exists())
+        self.assertTrue((self.root / "D" / "file.txt").exists())
+        self.assertTrue(self.root.exists())  # scan root untouched
+
+    def test_delete_refuses_tree_that_is_no_longer_empty(self):
+        self.mkdirs("A/B")
+        r = fs.scan_root(self.root)
+        self.write("A/B/newfile.txt", b"appeared after the scan")
+        deleted, removed, errors = fs.delete_empty_trees(r.empty_trees)
+        self.assertEqual(deleted, [])
+        self.assertEqual(removed, 0)
+        self.assertTrue(errors and "no longer empty" in errors[0])
+        self.assertTrue((self.root / "A" / "B" / "newfile.txt").exists())
+
+
+class TestDelete(SieveCase):
+    def test_permanent_delete(self):
+        f = self.write("gone.txt", b"x")
+        deleted, errors = fs.delete_files([f], mode="permanent")
+        self.assertEqual(deleted, [f])
+        self.assertEqual(errors, [])
+        self.assertFalse(f.exists())
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)
