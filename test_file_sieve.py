@@ -244,6 +244,87 @@ class TestEmptyTrees(SieveCase):
         self.assertTrue((self.root / "A" / "B" / "newfile.txt").exists())
 
 
+class TestSystemThreats(SieveCase):
+    def setUp(self):
+        super().setUp()
+        w = self.root / "Windows"
+        # Genuine system files at their canonical locations.
+        self.real_svchost = self.write("Windows/System32/svchost.exe", b"REAL-SVCHOST-BYTES")
+        self.real_svchost32 = self.write("Windows/SysWOW64/svchost.exe", b"REAL-32BIT-SVCHOST")
+        self.real_lsass = self.write("Windows/System32/lsass.exe", b"REAL-LSASS-BYTES")
+        self.real_notepad = self.write("Windows/System32/notepad.exe", b"REAL-NOTEPAD")
+        self.write("Windows/System32/kernel32.dll", b"REAL-KERNEL32")
+        self.write("Windows/explorer.exe", b"REAL-EXPLORER")
+
+    def names(self, result):
+        return {str(f.path): f for f in result.findings}
+
+    def test_planted_impostor_vs_planted_identical_copy(self):
+        evil = self.write("Users/bob/Downloads/svchost.exe", b"EVIL-PAYLOAD!")
+        planted_copy = self.write("Users/bob/AppData/Local/Temp/svchost.exe", b"REAL-SVCHOST-BYTES")
+        r = fs.scan_system_drive(self.root, verify_signatures=False)
+        by = self.names(r)
+        self.assertIn(str(evil), by)
+        self.assertEqual(by[str(evil)].severity, "Critical")
+        self.assertIn("DIFFERS", by[str(evil)].comparison)
+        self.assertIn(str(planted_copy), by)
+        self.assertIn("Byte-identical", by[str(planted_copy)].comparison)
+        # Canonical copies themselves are not findings.
+        self.assertNotIn(str(self.real_svchost), by)
+        self.assertNotIn(str(self.real_svchost32), by)
+
+    def test_typosquats_leetspeak_and_double_extension(self):
+        typo = self.write("Users/bob/Desktop/scvhost.exe", b"x")          # transposition
+        leet = self.write("Users/bob/Downloads/svch0st.exe", b"x")        # 0 for o
+        cyr = self.write("Users/bob/Downloads/lsаss.exe", b"x")     # Cyrillic а
+        dbl = self.write("Users/bob/Downloads/invoice.pdf.exe", b"x")
+        r = fs.scan_system_drive(self.root, verify_signatures=False)
+        by = self.names(r)
+        for p in (typo, leet, cyr, dbl):
+            self.assertIn(str(p), by, p)
+            self.assertGreaterEqual(fs.SEVERITY_RANK[by[str(p)].severity], 3)  # High+
+        self.assertTrue(any("double extension" in r_ for r_ in by[str(dbl)].reasons))
+
+    def test_notepad_impostor_and_bundled_dll_context(self):
+        fake_np = self.write("Users/bob/Downloads/notepad.exe", b"FAKE-NOTEPAD")
+        bundled = self.write("Program Files/SomeApp/kernel32.dll", b"BUNDLED")
+        winsxs = self.write("Windows/WinSxS/amd64_x/kernel32.dll", b"WINSXS-COPY")
+        unknown = self.write("Users/bob/Downloads/totally-unknown.exe", b"?")
+        r = fs.scan_system_drive(self.root, verify_signatures=False)
+        by = self.names(r)
+        self.assertIn(str(fake_np), by)
+        self.assertIn("DIFFERS", by[str(fake_np)].comparison)
+        self.assertIn(str(bundled), by)                     # core DLL out of place
+        # Medium by location, escalated to High because its content differs
+        # from the genuine System32 kernel32.dll.
+        self.assertEqual(by[str(bundled)].severity, "High")
+        self.assertIn("DIFFERS", by[str(bundled)].comparison)
+        self.assertNotIn(str(winsxs), by)                   # component store: legit
+        self.assertNotIn(str(unknown), by)                  # unknown name alone is not mimicry
+
+    def test_renamed_copy_group_links_to_system_name(self):
+        # Same bytes as the real lsass, but planted under a loader name in Downloads.
+        payload = self.write("Users/bob/Downloads/updater.exe", b"REAL-LSASS-BYTES")
+        fake = self.write("Users/bob/Downloads/lsass.exe", b"REAL-LSASS-BYTES")
+        r = fs.scan_system_drive(self.root, verify_signatures=False)
+        by = self.names(r)
+        self.assertIn(str(fake), by)
+        self.assertIn(str(payload), by[str(fake)].related)
+
+    def test_redistributable_only_flagged_when_user_writable(self):
+        bundled = self.write("Program Files/SomeApp/vcruntime140.dll", b"VC-RUNTIME")
+        stray = self.write("Users/bob/Downloads/vcruntime140.dll", b"VC-RUNTIME")
+        r = fs.scan_system_drive(self.root, verify_signatures=False)
+        by = self.names(r)
+        self.assertNotIn(str(bundled), by)
+        self.assertIn(str(stray), by)
+
+    def test_check_signatures_unavailable_is_safe(self):
+        # On non-Windows / without PowerShell this must return {} gracefully.
+        result = fs.check_signatures([str(self.real_svchost)])
+        self.assertIsInstance(result, dict)
+
+
 class TestDelete(SieveCase):
     def test_permanent_delete(self):
         f = self.write("gone.txt", b"x")

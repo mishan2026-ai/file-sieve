@@ -3,8 +3,10 @@
 A lightweight (Python standard library only — nothing to install) tool that
 sifts a folder tree looking for **duplicate files** and can **tidy loose
 files into type folders** (`Images`, `PDFs`, `ZIPs`, `Docs`, `Audio`,
-`Video`, `Code`, `Other`) — while refusing to touch files that belong to
-an application, so nothing breaks.
+`Video`, `Code`, `Other`), delete whole **empty folder trees**, and hunt an
+entire drive for **fake system files** (executables mimicking `svchost.exe`
+& friends) — while refusing to touch files that belong to an application,
+so nothing breaks.
 
 ## Run it
 
@@ -45,8 +47,11 @@ or double-click `run.bat`. Python 3.10+ on Windows/macOS/Linux.
    `.gitkeep`/hidden files aren't empty, and empty trees inside apps or
    code projects are protected like files. (Empty folders can't go to the
    Recycle Bin, so this deletion is permanent — dry-run is on by default.)
-6. **🛡 Protected tab** — every file Sieve refused to touch, and why.
-7. **Log tab** — everything that happened, including dry-run intentions.
+6. **⚠ Threats tab** (with *🛡 Hunt fake system files (whole drive)* ticked) —
+   a whole-drive search for executables mimicking genuine Windows system
+   files. See “Fake-system-file hunt” below.
+7. **🛡 Protected tab** — every file Sieve refused to touch, and why.
+8. **Log tab** — everything that happened, including dry-run intentions.
 
 ## How apps are kept safe
 
@@ -70,6 +75,46 @@ moving or deleting — if any of these apply:
 A random photo next to a lone installer in `Downloads` is *not* protected —
 only genuine app bundles are. Turn protection off only if you really mean it.
 
+## Fake-system-file hunt (whole drive)
+
+Tick **🛡 Hunt fake system files (whole drive)** (the root becomes `C:\`) and
+press *Sift files*, or run `python file_sieve.py --system-scan` (add
+`--json report.json` to save it; `--no-signature-check` skips verification).
+It walks the entire drive collecting only executables/libraries, then flags
+**potential threats** — files mimicking valid system filenames:
+
+- **Exact-name impostors:** `svchost.exe`, `lsass.exe`, `kernel32.dll`, …
+  anywhere other than their genuine homes (`Windows\System32`, `SysWOW64`,
+  `explorer.exe` in `Windows\`, Defender folders, …). Critical processes in
+  user-writable folders (`Downloads`, `%TEMP%`, `%APPDATA%`, `ProgramData`, …)
+  rate **Critical**.
+- **Typosquats:** one/two-edit misspellings (`scvhost.exe`, `exploer.exe`),
+  leetspeak (`svch0st.exe`), and homoglyph spellings (Cyrillic/Greek
+  look-alike letters), plus invisible Unicode direction-control (RTLO)
+  filename tricks.
+- **Deceptive double extensions:** `invoice.pdf.exe`, `photo.jpg.scr`.
+
+Every suspect is **compared against the genuine copies found on the same
+drive**: SHA-256 identical → “planted copy of the real binary”; different →
+“impostor binary”. Identical bytes under *different* filenames (renamed
+copies) are linked too. Finally, flagged files (and the canonical critical
+binaries, so a *replaced* real `lsass.exe` shows up as tampering) get an
+**Authenticode signature check** via PowerShell; unsigned/invalid results
+escalate severity.
+
+False-positive guards: Windows' component stores (`WinSxS`, `DriverStore`,
+`servicing`, `assembly`, `WindowsApps`, `Microsoft.NET\Framework*`) and
+genuine system directories are never flagged by location; bundled runtime
+DLLs (`vcruntime140.dll`, `api-ms-win-*`, …) only flag in user-writable
+places; real dotted components (`Windows.Data.Pdf.dll`) and look-alike
+System32 residents (`win32k.sys`) are left alone.
+
+A finding is a file *mimicking* a system name — investigate, don't panic.
+From the GUI Threats tab you can **Reveal in Explorer**, **Export** the
+report (JSON/text), **Copy summary**, or send a suspect to the Recycle Bin
+(dry-run rules apply). A full-drive run takes a while and logs expected
+permission errors for protected corners of the drive.
+
 ## CLI
 
 ```
@@ -79,6 +124,8 @@ python file_sieve.py C:\Downloads --organize --dest C:\Sorted --apply   # actual
 python file_sieve.py C:\Downloads --undo --dest C:\Sorted
 python file_sieve.py C:\Mess --delete-empty-trees            # dry run
 python file_sieve.py C:\Mess --delete-empty-trees --apply    # delete whole empty trees
+python file_sieve.py --system-scan --json threats.json       # hunt fake system files on C:
+python file_sieve.py D:\ --system-scan --no-signature-check  # same, on D:, faster
 python file_sieve.py C:\Mess --min-mb 1 --mode extension --no-protect   # escape hatches
 ```
 
@@ -92,4 +139,6 @@ Covers duplicate detection (including same-size/same-head different-middle
 files), keeper strategies, every protection heuristic, organize planning
 (no overwrites, protected skipped), apply + undo round-trip, deletion, and
 empty-tree detection/deletion (maximal trees, `.gitkeep`/hidden blockers,
-protected app/project trees, refusing trees that are no longer empty).
+protected app/project trees, refusing trees that are no longer empty), and
+fake-system-file detection (impostors vs planted identical copies, typosquat/
+leetspeak/homoglyph names, double extensions, WinSxS whitelisting).

@@ -26,6 +26,14 @@ Safety model
   deleting one removes the entire tree bottom-up with rmdir only, after
   re-verifying it is still empty. The scan root itself is never proposed.
 * Dry-run/preview is the default for organize plans and deletions.
+* Optional whole-drive hunt (`--system-scan` / GUI checkbox) for executables
+  mimicking genuine Windows system filenames: exact-name impostors in the
+  wrong place, typosquats (edit distance, leetspeak, homoglyphs), deceptive
+  double extensions and RTLO spoofing — cross-checked by SHA-256 comparison
+  against the genuine system copies on the same drive and by Authenticode
+  signature verification. Findings are *potential* threats to investigate,
+  not verdicts; Windows' own component stores (WinSxS, DriverStore, …) and
+  genuine system directories are whitelisted by location.
 """
 
 from __future__ import annotations
@@ -368,6 +376,62 @@ def _build_empty_trees(root_path: Path, all_dirs: list[Path], content_dirs: set[
     return trees
 
 
+def _find_duplicate_groups(files: list[FileInfo], min_size: int = 0,
+                           progress=None, cancel: threading.Event | None = None,
+                           errors: list[str] | None = None) -> list[DupGroup]:
+    """Group byte-identical files: size -> partial hash -> full SHA-256."""
+    if errors is None:
+        errors = []
+
+    def check_cancel():
+        if cancel is not None and cancel.is_set():
+            raise ScanCancelled()
+
+    by_size: dict[int, list[FileInfo]] = defaultdict(list)
+    for f in files:
+        if f.size >= max(min_size, 0):
+            by_size[f.size].append(f)
+    candidates = {s: fs for s, fs in by_size.items() if len(fs) > 1}
+
+    # Stage 2: partial hash (head + tail) — cheaply splits most groups.
+    stage2: dict[tuple[int, str], list[FileInfo]] = defaultdict(list)
+    full_cache: dict[str, str] = {}
+    items = list(candidates.items())
+    for i, (size, group_files) in enumerate(items):
+        check_cancel()
+        for f in group_files:
+            if f.size == 0:
+                digest = hashlib.sha256(b"").hexdigest()
+            elif f.size <= 256 * 1024:
+                digest = _hash(f.path, errors=errors, cancel=cancel)
+                if digest:
+                    full_cache[str(f.path)] = digest
+            else:
+                digest = _hash(f.path, limit=65536, tail=65536,
+                               errors=errors, cancel=cancel)
+            if digest:
+                stage2[(size, digest)].append(f)
+        if progress:
+            progress("Comparing file contents (1/2)", i + 1, len(items))
+
+    # Stage 3: full SHA-256 for the survivors.
+    stage3: dict[tuple[int, str], list[FileInfo]] = defaultdict(list)
+    survivors = [fs for fs in stage2.values() if len(fs) > 1]
+    for i, group_files in enumerate(survivors):
+        check_cancel()
+        for f in group_files:
+            digest = full_cache.get(str(f.path)) or _hash(f.path, errors=errors, cancel=cancel)
+            if digest:
+                stage3[(f.size, digest)].append(f)
+        if progress:
+            progress("Comparing file contents (2/2)", i + 1, len(survivors))
+
+    groups = [DupGroup(digest=d, size=s, files=sorted(fs, key=lambda x: str(x.path)))
+              for (s, d), fs in stage3.items() if len(fs) > 1]
+    groups.sort(key=lambda g: (-g.wasted, -g.size))
+    return groups
+
+
 def scan_root(root: str | Path, *, min_size: int = 0, include_hidden: bool = False,
               follow_symlinks: bool = False, find_duplicates: bool = True,
               find_empty: bool = True,
@@ -472,49 +536,9 @@ def scan_root(root: str | Path, *, min_size: int = 0, include_hidden: bool = Fal
                 result.protected[str(f.path)] = reason
 
     if find_duplicates:
-        by_size: dict[int, list[FileInfo]] = defaultdict(list)
-        for f in collected:
-            if f.size >= max(min_size, 0):
-                by_size[f.size].append(f)
-        candidates = {s: fs for s, fs in by_size.items() if len(fs) > 1}
-
-        # Stage 2: partial hash (head + tail) — cheaply splits most groups.
-        stage2: dict[tuple[int, str], list[FileInfo]] = defaultdict(list)
-        full_cache: dict[str, str] = {}
-        items = list(candidates.items())
-        for i, (size, files) in enumerate(items):
-            check_cancel()
-            for f in files:
-                if f.size == 0:
-                    digest = hashlib.sha256(b"").hexdigest()
-                elif f.size <= 256 * 1024:
-                    digest = _hash(f.path, errors=result.errors, cancel=cancel)
-                    if digest:
-                        full_cache[str(f.path)] = digest
-                else:
-                    digest = _hash(f.path, limit=65536, tail=65536,
-                                   errors=result.errors, cancel=cancel)
-                if digest:
-                    stage2[(size, digest)].append(f)
-            if progress:
-                progress("Comparing file contents (1/2)", i + 1, len(items))
-
-        # Stage 3: full SHA-256 for the survivors.
-        stage3: dict[tuple[int, str], list[FileInfo]] = defaultdict(list)
-        survivors = [fs for fs in stage2.values() if len(fs) > 1]
-        for i, files in enumerate(survivors):
-            check_cancel()
-            for f in files:
-                digest = full_cache.get(str(f.path)) or _hash(
-                    f.path, errors=result.errors, cancel=cancel)
-                if digest:
-                    stage3[(f.size, digest)].append(f)
-            if progress:
-                progress("Comparing file contents (2/2)", i + 1, len(survivors))
-
-        result.groups = [DupGroup(digest=d, size=s, files=sorted(fs, key=lambda x: str(x.path)))
-                         for (s, d), fs in stage3.items() if len(fs) > 1]
-        result.groups.sort(key=lambda g: (-g.wasted, -g.size))
+        result.groups = _find_duplicate_groups(collected, min_size,
+                                               progress=progress, cancel=cancel,
+                                               errors=result.errors)
 
     result.elapsed = time.time() - started
     return result
@@ -587,6 +611,636 @@ def delete_empty_trees(trees: list[EmptyTree | Path],
         if progress:
             progress("Deleting empty trees", idx + 1, len(normalised))
     return deleted, removed, errors
+
+
+# --------------------------------------------------------------------------
+# Full-drive hunt for fake / mimicking system files
+# --------------------------------------------------------------------------
+#
+# Malware routinely names itself svchost.exe / explorer.exe / kernel32.dll,
+# or a one-letter-off typosquat of one (scvhost, svch0st), and drops the copy
+# in a user-writable folder. This engine walks a whole drive collecting only
+# executables/libraries, then flags:
+#   * known system filenames in non-canonical locations,
+#   * near-miss spellings (edit distance, leetspeak, homoglyphs, RTLO tricks),
+#   * deceptive double extensions (invoice.pdf.exe),
+# cross-checked by comparing SHA-256 content against the genuine system
+# copies found on the same drive, and (optionally) Authenticode signatures.
+
+EXECUTABLE_EXTS = {
+    ".exe", ".scr", ".com", ".pif", ".msi", ".dll", ".sys", ".cpl", ".ocx",
+    ".drv", ".bat", ".cmd", ".ps1", ".hta", ".jar",
+}
+
+# Canonical home directories, relative to the drive root. "{W}" = the Windows
+# folder name ("Windows" on a normal install). A trailing "\*" is a wildcard
+# for onelevels below a Store-app-style bundle folder. Kinds: "critical"
+# (core OS processes — a stray copy is a strong signal), "core-dll", "tool"
+# (well-known Windows utilities), "redistributable" (legitimately bundled
+# inside third-party apps, so only flagged in user-writable locations).
+_SYSTEM_KIND: dict[str, str] = {}
+SYSTEM_BINARIES: dict[str, tuple[str, ...]] = {}
+
+
+def _register(names, dirs, kind):
+    for n in names:
+        SYSTEM_BINARIES[n.lower()] = tuple(dirs)
+        _SYSTEM_KIND[n.lower()] = kind
+
+
+_WIN_DIRS = ("{W}\\System32", "{W}\\SysWOW64")
+
+CRITICAL_PROCESSES = {
+    "smss.exe", "csrss.exe", "wininit.exe", "winlogon.exe", "lsass.exe", "lsm.exe",
+    "services.exe", "svchost.exe", "spoolsv.exe", "dllhost.exe", "rundll32.exe",
+    "conhost.exe", "dwm.exe", "explorer.exe", "audiodg.exe", "fontdrvhost.exe",
+    "logonui.exe", "userinit.exe", "taskhost.exe", "taskhostw.exe", "taskhostex.exe",
+    "ctfmon.exe", "sihost.exe", "wlanext.exe", "sppsvc.exe", "msdtc.exe",
+    "searchindexer.exe", "searchprotocolhost.exe", "searchfilterhost.exe",
+    "runtimebroker.exe", "applicationframehost.exe", "wmiprvse.exe",
+    "trustedinstaller.exe", "tiworker.exe", "msmpeng.exe", "nissrv.exe",
+    "securityhealthservice.exe", "sgrmbroker.exe",
+}
+_register(CRITICAL_PROCESSES, _WIN_DIRS, "critical")
+_register(["explorer.exe"], ("{W}",), "critical")
+_register(["trustedinstaller.exe", "tiworker.exe"], ("{W}\\servicing",), "critical")
+_register(["wmiprvse.exe"], ("{W}\\System32\\wbem", "{W}\\SysWOW64\\wbem"), "critical")
+_register(["msmpeng.exe", "nissrv.exe", "mpcmdrun.exe"],
+          ("Program Files\\Windows Defender", "Program Files (x86)\\Windows Defender",
+           "Program Files\\Windows Defender\\Platform\\*",
+           "Program Files (x86)\\Windows Defender\\Platform\\*"), "critical")
+_register(["securityhealthservice.exe", "securityhealthsystray.exe"],
+          ("{W}\\System32", "{W}\\SysWOW64",
+           "Program Files\\Windows Defender", "Program Files (x86)\\Windows Defender"), "critical")
+
+_register(["notepad.exe", "cmd.exe", "taskmgr.exe", "mmc.exe", "control.exe",
+           "winver.exe", "regsvr32.exe", "wscript.exe", "cscript.exe", "mshta.exe",
+           "wordpad.exe", "write.exe", "cleanmgr.exe", "mobsync.exe", "vssvc.exe",
+           "dfrgsvc.exe"], _WIN_DIRS, "tool")
+_register(["regedit.exe"], ("{W}",), "tool")
+_register(["powershell.exe"],
+          ("{W}\\System32\\WindowsPowerShell\\v1.0", "{W}\\SysWOW64\\WindowsPowerShell\\v1.0"), "tool")
+_register(["pwsh.exe"], ("Program Files\\PowerShell", "Program Files\\PowerShell\\*"), "tool")
+_register(["calc.exe", "mspaint.exe"],
+          ("{W}\\System32", "{W}\\SysWOW64", "Program Files\\WindowsApps\\*"), "tool")
+_register(["iexplore.exe"], ("Program Files\\Internet Explorer", "Program Files (x86)\\Internet Explorer"), "tool")
+_register(["microsoftedge.exe"],
+          ("Program Files (x86)\\Microsoft\\Edge\\Application", "Program Files\\Microsoft\\Edge\\Application",
+           "Program Files (x86)\\Microsoft\\EdgeWebView\\Application",
+           "Program Files\\Microsoft\\EdgeWebView\\Application"), "tool")
+
+_register(["ntdll.dll", "kernel32.dll", "kernelbase.dll", "user32.dll", "gdi32.dll",
+           "advapi32.dll", "sechost.dll", "rpcss.dll", "ole32.dll", "combase.dll",
+           "shell32.dll", "shlwapi.dll", "setupapi.dll", "crypt32.dll", "bcrypt.dll",
+           "ncrypt.dll", "powrprof.dll", "profapi.dll", "imm32.dll", "win32u.dll",
+           "msvcrt.dll", "ws2_32.dll", "dnsapi.dll", "iphlpapi.dll", "version.dll",
+           "wininet.dll", "urlmon.dll", "sensapi.dll", "dbghelp.dll", "imagehlp.dll",
+           "psapi.dll", "kernel.appcore.dll", "userenv.dll", "winsta.dll", "umpo.dll",
+           "authz.dll", "samsrv.dll", "lsasrv.dll"], _WIN_DIRS, "core-dll")
+_register(["clr.dll"],
+          ("{W}\\Microsoft.NET\\Framework\\v4.0.30319", "{W}\\Microsoft.NET\\Framework64\\v4.0.30319",
+           "{W}\\Microsoft.NET\\Framework\\*", "{W}\\Microsoft.NET\\Framework64\\*"), "core-dll")
+_register(["mscoree.dll"],
+          ("{W}\\System32", "{W}\\SysWOW64",
+           "{W}\\Microsoft.NET\\Framework\\v4.0.30319", "{W}\\Microsoft.NET\\Framework64\\v4.0.30319",
+           "{W}\\Microsoft.NET\\Framework\\*", "{W}\\Microsoft.NET\\Framework64\\*"), "core-dll")
+
+_register(["ucrtbase.dll", "msvcp140.dll", "vcruntime140.dll", "vcruntime140_1.dll",
+           "concrt140.dll", "vccorlib140.dll", "msvcr120.dll", "msvcp120.dll",
+           "msvcr110.dll", "msvcp110.dll", "msvcr100.dll", "msvcp100.dll",
+           "msvcr90.dll", "msvcp90.dll"], _WIN_DIRS, "redistributable")
+
+# Windows' own side-by-side / component stores hold legitimate copies of
+# system binaries in odd-looking paths — never flag those by location.
+_LEGIT_STORE_FRAGMENTS = (
+    "\\winsxs\\", "\\driverstore\\filerepository\\", "\\windows\\servicing\\",
+    "\\windows\\assembly\\", "\\$windows.~bt\\", "\\microsoft.net\\framework",
+    "\\microsoft.net\\framework64\\", "\\windowsapps\\",
+)
+_WRITABLE_PARTS = {
+    "users", "appdata", "temp", "tmp", "downloads", "desktop", "documents",
+    "pictures", "public", "programdata", "perflogs",
+}
+DECEPTIVE_INNER_EXTS = {
+    ".pdf", ".doc", ".docx", ".xls", ".xlsx", ".ppt", ".pptx", ".jpg", ".jpeg",
+    ".png", ".gif", ".txt", ".zip", ".mp3", ".mp4", ".rtf", ".csv",
+}
+_BIDI_CONTROLS = {0x202A, 0x202B, 0x202C, 0x202D, 0x202E, 0x2066, 0x2067, 0x2068,
+                 0x2069, 0x200E, 0x200F, 0xFEFF}
+SEVERITY_RANK = {"Critical": 4, "High": 3, "Medium": 2, "Low": 1}
+_RANK_SEVERITY = {v: k for k, v in SEVERITY_RANK.items()}
+
+
+def _escalate(severity: str) -> str:
+    return _RANK_SEVERITY[min(4, SEVERITY_RANK.get(severity, 1) + 1)]
+
+
+def system_drive_root() -> Path:
+    drive = os.environ.get("SystemDrive", "C:")
+    anchor = Path(drive + "\\").anchor if os.name == "nt" else "/"
+    return Path(anchor or "C:\\")
+
+
+@dataclass
+class ThreatFinding:
+    path: Path
+    name: str
+    severity: str = "Medium"  # Critical | High | Medium | Low
+    reasons: list[str] = field(default_factory=list)
+    canonical_path: str | None = None     # where the genuine file should live
+    comparison: str = ""                  # hash comparison vs the genuine copy
+    sha256: str | None = None
+    signer: str | None = None             # Authenticode status/signer, if checked
+    related: list[str] = field(default_factory=list)  # other paths, same content
+
+    def add(self, severity: str, reason: str):
+        if SEVERITY_RANK.get(severity, 0) > SEVERITY_RANK.get(self.severity, 0):
+            self.severity = severity
+        if reason not in self.reasons:
+            self.reasons.append(reason)
+
+    def escalate(self, reason: str):
+        self.severity = _escalate(self.severity)
+        if reason not in self.reasons:
+            self.reasons.append(reason)
+
+
+@dataclass
+class SystemScanResult:
+    root: Path
+    total_files: int = 0
+    executable_files: int = 0
+    findings: list[ThreatFinding] = field(default_factory=list)
+    duplicate_groups: list[DupGroup] = field(default_factory=list)
+    errors: list[str] = field(default_factory=list)
+    dropped_errors: int = 0
+    elapsed: float = 0.0
+    signatures_checked: bool = False
+    cancelled: bool = False
+
+    @property
+    def severity_counts(self) -> dict[str, int]:
+        counts: dict[str, int] = defaultdict(int)
+        for f in self.findings:
+            counts[f.severity] += 1
+        return dict(counts)
+
+
+def _damerau(a: str, b: str) -> int:
+    """Optimal-string-alignment distance (adjacent transposition costs 1)."""
+    la, lb = len(a), len(b)
+    if abs(la - lb) > 2:
+        return abs(la - lb)
+    prev2: list[int] | None = None
+    prev = list(range(lb + 1))
+    for i in range(1, la + 1):
+        cur = [i] + [0] * lb
+        for j in range(1, lb + 1):
+            cost = 0 if a[i - 1] == b[j - 1] else 1
+            cur[j] = min(prev[j] + 1, cur[j - 1] + 1, prev[j - 1] + cost)
+            if (prev2 is not None and i > 1 and j > 1
+                    and a[i - 1] == b[j - 2] and a[i - 2] == b[j - 1]):
+                cur[j] = min(cur[j], prev2[j - 2] + 1)
+        prev2, prev = prev, cur
+    return prev[lb]
+
+
+_CONFUSABLES = str.maketrans({
+    "а": "a", "е": "e", "о": "o", "р": "p", "с": "c", "х": "x", "у": "y",
+    "і": "i", "ї": "i", "ј": "j", "ѕ": "s", "һ": "h", "ԁ": "d", "ԍ": "g",
+    "ο": "o", "α": "a", "ε": "e", "ν": "v", "ρ": "p", "τ": "t", "ι": "i",
+})
+_LEET = str.maketrans({"0": "o", "1": "l", "3": "e", "4": "a", "5": "s", "7": "t", "8": "b"})
+
+
+def _normalized_stem(stem_lower: str) -> str:
+    """Map homoglyphs and leetspeak digits back to plain letters."""
+    return stem_lower.translate(_CONFUSABLES).translate(_LEET)
+
+
+def _windows_rel_name(root_path: Path) -> str:
+    if (root_path / "Windows").is_dir():
+        return "Windows"
+    system_root = os.environ.get("SystemRoot", "")
+    name = Path(system_root).name if system_root else ""
+    return name or "Windows"
+
+
+def _canonical_templates(name_lower: str, root_path: Path) -> tuple[list[Path], list[Path], str]:
+    """(exact dirs, wildcard-prefix dirs, kind) for a known system filename."""
+    if name_lower.startswith(("api-ms-win-", "ext-ms-win-")):
+        templates, kind = _WIN_DIRS, "redistributable"
+    elif name_lower in SYSTEM_BINARIES:
+        templates, kind = SYSTEM_BINARIES[name_lower], _SYSTEM_KIND.get(name_lower, "tool")
+    else:
+        return [], [], ""
+    win = _windows_rel_name(root_path)
+    exact: list[Path] = []
+    wild: list[Path] = []
+    for t in templates:
+        resolved = root_path / t.replace("{W}", win).replace("\\", "/")
+        if str(resolved).endswith("*"):
+            wild.append(resolved.parent)
+        else:
+            exact.append(resolved)
+    return exact, wild, kind
+
+
+def _is_canonical(parent: Path, exact: list[Path], wild: list[Path],
+                  root_path: Path | None = None) -> bool:
+    pk = _key(parent.absolute())
+    if pk in {_key(d) for d in exact}:
+        return True
+    parents = {_key(p) for p in parent.absolute().parents}
+    if any(pk == _key(w) or _key(w) in parents for w in wild):
+        return True
+    # Tail matching, so scanning a subfolder (e.g. C:\Windows\System32 itself)
+    # still recognises genuine locations: the parent's trailing segments must
+    # equal the template's segments (e.g. …\Windows\System32).
+    if root_path is not None:
+        pparts = [str(p).lower() for p in parent.absolute().parts]
+        for d in exact:
+            try:
+                segs = [str(p).lower() for p in d.absolute().relative_to(root_path.absolute()).parts]
+            except ValueError:
+                continue
+            if len(segs) >= 2 and pparts[-len(segs):] == segs:
+                return True
+            # One-segment templates ("{W}" for explorer.exe): only genuine
+            # directly under a drive root, e.g. C:\Windows.
+            if len(segs) == 1 and pparts[-1:] == segs and \
+                    parent.absolute().parent == Path(parent.absolute().anchor):
+                return True
+    return False
+
+
+def _in_system_dir(parent: Path, root_path: Path) -> bool:
+    """True when the folder sits inside a genuine Windows system directory."""
+    parts = [str(p).lower() for p in parent.absolute().parts]
+    win = _windows_rel_name(root_path).lower()
+    if parts and parts[-1] in ("system32", "syswow64"):
+        return True
+    return any(parts[i] == win and parts[i + 1] in ("system32", "syswow64", "servicing")
+               for i in range(len(parts) - 1))
+
+
+def _is_writable_location(path: Path, root_path: Path) -> tuple[bool, str]:
+    # Judge by the path *relative to the scanned root* — ancestors above the
+    # root (e.g. a scan of a folder inside %TEMP%) must not count.
+    try:
+        rel_parts = [str(p).lower() for p in path.absolute().relative_to(root_path.absolute()).parts]
+    except ValueError:
+        rel_parts = [str(p).lower() for p in path.absolute().parts[1:]]
+    if any(p in _WRITABLE_PARTS for p in rel_parts):
+        return True, "user-writable folder"
+    drive_root = len(root_path.absolute().parts) <= 1  # e.g. C:\ itself
+    if drive_root and len(rel_parts) <= 1:
+        return True, "top level of the drive"
+    return False, "non-system folder"
+
+
+def _is_reparse(path: Path) -> bool:
+    try:
+        return bool(getattr(path.lstat(), "st_file_attributes", 0) & 0x400)
+    except OSError:
+        return False
+
+
+def check_signatures(paths: list[str]) -> dict[str, tuple[str, str]]:
+    """Batch Authenticode check via one PowerShell process (Windows only).
+
+    Returns {path: (status, signer_subject)}. Empty dict when unavailable —
+    callers simply proceed without signature evidence.
+    """
+    if os.name != "nt" or not paths:
+        return {}
+    import subprocess
+
+    ps = shutil.which("powershell") or shutil.which("pwsh")
+    if not ps:
+        return {}
+    script = (
+        "$ErrorActionPreference='SilentlyContinue'\n"
+        "while(($line=[Console]::In.ReadLine()) -ne $null){ $p=$line.Trim(); if(-not $p){continue}\n"
+        " try { $s=Get-AuthenticodeSignature -LiteralPath $p\n"
+        " $signer=''; if($s.SignerCertificate){$signer=$s.SignerCertificate.Subject}\n"
+        " [pscustomobject]@{Path=$p;Status=[string]$s.Status;Signer=$signer} | ConvertTo-Json -Compress }\n"
+        " catch { [pscustomobject]@{Path=$p;Status='Error';Signer=$_.Exception.Message} | ConvertTo-Json -Compress } }\n"
+    )
+    try:
+        proc = subprocess.run([ps, "-NoProfile", "-NonInteractive", "-Command", script],
+                              input="\n".join(paths) + "\n", text=True,
+                              capture_output=True, timeout=300)
+    except (OSError, subprocess.SubprocessError):
+        return {}
+    out: dict[str, tuple[str, str]] = {}
+    for line in proc.stdout.splitlines():
+        line = line.strip()
+        if not line.startswith("{"):
+            continue
+        try:
+            obj = json.loads(line)
+            out[str(obj["Path"])] = (str(obj.get("Status", "")), str(obj.get("Signer", "")))
+        except (ValueError, KeyError, TypeError):
+            continue
+    return out
+
+
+def scan_system_drive(root: str | Path, *, verify_signatures: bool = True,
+                      progress=None, cancel: threading.Event | None = None) -> SystemScanResult:
+    """Hunt a whole drive for executables mimicking genuine system files.
+
+    `progress(stage, done, total)` — total is unknown while walking, so the
+    stage string carries the counts. Raises ScanCancelled on cancel.
+    """
+    root_path = Path(root).absolute()
+    result = SystemScanResult(root=root_path)
+    started = time.time()
+
+    def check_cancel():
+        if cancel is not None and cancel.is_set():
+            raise ScanCancelled()
+
+    def add_error(msg: str):
+        if len(result.errors) < 5000:
+            result.errors.append(msg)
+        else:
+            result.dropped_errors += 1
+
+    exe_files: list[FileInfo] = []
+    skipped_root_names = {"$recycle.bin", "system volume information", "recovery"}
+    try:
+        for dirpath, dirnames, filenames in os.walk(root_path, topdown=True):
+            check_cancel()
+            current = Path(dirpath)
+            dirnames[:] = [d for d in dirnames
+                           if d.lower() not in skipped_root_names
+                           and not (current / d).is_symlink()
+                           and not _is_reparse(current / d)]
+            result.total_files += len(filenames)
+            for name in filenames:
+                if Path(name).suffix.lower() in EXECUTABLE_EXTS:
+                    full = current / name
+                    try:
+                        st = full.stat()
+                    except OSError as exc:
+                        add_error(f"{full}: {exc}")
+                        continue
+                    exe_files.append(FileInfo(path=full, size=st.st_size, mtime=st.st_mtime))
+            if progress:
+                progress(f"Scanning {root_path} — {result.total_files:,} files · "
+                         f"{len(exe_files):,} executables/binaries",
+                         result.total_files, result.total_files)
+    except ScanCancelled:
+        result.cancelled = True
+        result.elapsed = time.time() - started
+        raise
+    result.executable_files = len(exe_files)
+
+    findings: dict[str, ThreatFinding] = {}
+
+    def ensure(f: FileInfo) -> ThreatFinding:
+        k = _key(f.path)
+        if k not in findings:
+            findings[k] = ThreatFinding(path=f.path, name=f.path.name)
+        return findings[k]
+
+    def is_store_path(p: Path) -> bool:
+        norm = "\\" + "\\".join(str(x).lower() for x in p.absolute().parts) + "\\"
+        return any(frag in norm for frag in _LEGIT_STORE_FRAGMENTS)
+
+    canonical_by_name: dict[str, list[FileInfo]] = defaultdict(list)
+    known_by_name: dict[str, list[FileInfo]] = defaultdict(list)
+
+    for f in exe_files:
+        check_cancel()
+        name = f.path.name
+        lower = name.lower()
+        stem = lower.rsplit(".", 1)[0] if "." in lower else lower
+        suffix = f.path.suffix.lower()
+        store = is_store_path(f.path)
+        writable, loc_label = _is_writable_location(f.path, root_path)
+        exact_dirs, wild_dirs, kind = _canonical_templates(lower, root_path)
+        known = bool(exact_dirs or wild_dirs)
+        canonical = known and _is_canonical(f.path.parent, exact_dirs, wild_dirs, root_path)
+        if known:
+            known_by_name[lower].append(f)
+            if canonical:
+                canonical_by_name[lower].append(f)
+        ref = str(exact_dirs[0] / name) if exact_dirs else (
+            str(wild_dirs[0] / name) if wild_dirs else None)
+
+        if any(ord(c) in _BIDI_CONTROLS for c in name):
+            ensure(f).add("Critical",
+                          "Filename contains invisible Unicode direction-control characters "
+                          "(right-to-left override spoofing)")
+
+        # Genuine OS components have dotted names too (Windows.Data.Pdf.dll);
+        # only cry double-extension outside genuine system directories.
+        if suffix in EXECUTABLE_EXTS and name.count(".") >= 2 \
+                and not (_in_system_dir(f.path.parent, root_path) and not writable):
+            inner = "." + lower.rsplit(".", 2)[1]
+            if inner in DECEPTIVE_INNER_EXTS:
+                ensure(f).add("High",
+                              f"Deceptive double extension ('{lower}'): masquerades as a "
+                              f"{inner} document/file but runs as a {suffix} program")
+
+        if known and not store and not canonical:
+            if kind == "redistributable" and not writable:
+                pass  # bundled runtime copies inside apps are normal
+            else:
+                if kind == "critical":
+                    severity = "Critical" if writable else "High"
+                elif kind == "core-dll":
+                    severity = "High" if writable else "Medium"
+                elif kind == "redistributable":
+                    severity = "Medium"
+                else:
+                    severity = "High" if writable else "Medium"
+                finding = ensure(f)
+                finding.canonical_path = ref
+                finding.add(severity,
+                            f"Named exactly like the system file '{name}' ({kind}) but sits in a "
+                            f"{loc_label}: {f.path.parent} — genuine copies live in {ref}")
+
+        if not known and suffix in EXECUTABLE_EXTS and not store:
+            normalized = _normalized_stem(stem)
+            best_name, best_dist, best_confusable = None, 99, False
+            for canon in SYSTEM_BINARIES:
+                canon_stem = canon.rsplit(".", 1)[0]
+                if normalized == canon_stem:
+                    if canon_stem != stem:
+                        best_name, best_dist, best_confusable = canon, 0, True
+                        break
+                    continue
+                if abs(len(stem) - len(canon_stem)) > 2:
+                    continue
+                dist = _damerau(stem, canon_stem)
+                threshold = 1 if len(canon_stem) <= 8 else 2
+                if dist <= threshold and dist < best_dist:
+                    best_name, best_dist, best_confusable = canon, dist, False
+            # A look-alike already living inside a genuine system directory
+            # (win32k.sys, WmiPrvSD.dll, the *d.dll debug runtimes, ...) is a
+            # real OS component, not a typosquat — those need admin to plant.
+            if best_name and _in_system_dir(f.path.parent, root_path) and not writable:
+                best_name = None
+            if best_name:
+                is_crit = best_name in CRITICAL_PROCESSES
+                if best_confusable:
+                    severity = ("Critical" if writable else "High") if is_crit else (
+                        "Medium" if writable else "")
+                    detail = ("look-alike (homoglyph / leetspeak) spelling of the system file "
+                              f"'{best_name}'")
+                else:
+                    severity = ("High" if writable else "Medium") if is_crit else (
+                        "Medium" if writable else "")
+                    detail = (f"filename is edit-distance {best_dist} from the system file "
+                              f"'{best_name}' — possible typosquat")
+                if severity:
+                    finding = ensure(f)
+                    c_exact, c_wild, _ = _canonical_templates(best_name, root_path)
+                    finding.canonical_path = (str(c_exact[0] / best_name) if c_exact else
+                                              str(c_wild[0] / best_name) if c_wild else None)
+                    finding.add(severity,
+                                f"'{name}' in a {loc_label} ({f.path.parent}): {detail}")
+
+    # --- Compare content: same-name copies vs the genuine canonical copies,
+    #     and renamed copies (identical bytes under different filenames). ---
+    def cmp_progress(stage, done, total):
+        if progress:
+            progress(f"Comparing executables by content — {stage} {done}/{total}", done, total)
+
+    hash_groups = _find_duplicate_groups(exe_files, 0, progress=cmp_progress,
+                                         cancel=cancel, errors=result.errors)
+    result.duplicate_groups = hash_groups
+    hash_by_path: dict[str, str] = {}
+    for g in hash_groups:
+        for f in g.files:
+            hash_by_path[_key(f.path)] = g.digest
+
+    for name_lower, group in known_by_name.items():
+        if len(group) < 2:
+            continue
+        for f in group:
+            if _key(f.path) not in hash_by_path:
+                digest = _hash(f.path, errors=result.errors, cancel=cancel)
+                if digest:
+                    hash_by_path[_key(f.path)] = digest
+        canon_hashes = {}
+        for f in canonical_by_name.get(name_lower, []):
+            digest = hash_by_path.get(_key(f.path))
+            if digest:
+                canon_hashes[digest] = f.path
+        for f in group:
+            finding = findings.get(_key(f.path))
+            if finding is None:
+                continue
+            digest = hash_by_path.get(_key(f.path))
+            finding.sha256 = digest or finding.sha256
+            if not digest:
+                finding.comparison = "Could not read file to compare hashes"
+            elif canon_hashes and digest in canon_hashes:
+                finding.comparison = f"Byte-identical to the canonical {canon_hashes[digest]}"
+                finding.add(finding.severity,
+                            "content matches the genuine system copy — a planted copy of the real binary")
+            elif canon_hashes:
+                canon_path = next(iter(canon_hashes.values()))
+                finding.comparison = f"Content DIFFERS from the canonical {canon_path}"
+                finding.escalate(
+                    f"different content from the legitimate '{name_lower}' — impostor binary, "
+                    "not a copy of the real system file")
+            else:
+                finding.comparison = "No canonical copy found on this drive to compare against"
+
+    for g in hash_groups:
+        distinct = {f.path.name.lower() for f in g.files}
+        if len(distinct) < 2:
+            continue
+        flagged = [f for f in g.files if _key(f.path) in findings]
+        if not flagged:
+            continue
+        for f in flagged:
+            finding = findings[_key(f.path)]
+            finding.sha256 = g.digest
+            others = [str(o.path) for o in g.files if o is not f]
+            finding.related = sorted(set(finding.related) | set(others))
+            finding.add(finding.severity,
+                        "byte-identical content also found under a different filename "
+                        f"({'; '.join(others)}) — renamed-copy masquerade")
+            if any(o.path.name.lower() in SYSTEM_BINARIES for o in g.files if o is not f):
+                finding.escalate(
+                    "identical bytes to a genuine system-named file under a different name")
+
+    # --- Authenticode signatures for flagged files (+ canonical criticals,
+    #     whose signature failing means the real system binary was replaced).
+    if verify_signatures and (findings or canonical_by_name):
+        sig_targets: list[Path] = [findings[k].path for k in findings]
+        canonical_targets: set[str] = set()
+        for canon_name in CRITICAL_PROCESSES:
+            c_exact, _, _ = _canonical_templates(canon_name, root_path)
+            for directory in c_exact:
+                candidate = directory / canon_name
+                if candidate.is_file():
+                    canonical_targets.add(_key(candidate))
+                    if _key(candidate) not in {_key(p) for p in sig_targets}:
+                        sig_targets.append(candidate)
+        capped = sig_targets[:600]
+        if len(sig_targets) > 600:
+            add_error(f"Signature check capped at 600 files ({len(sig_targets) - 600} not checked)")
+        sigs = check_signatures([str(p) for p in capped])
+        result.signatures_checked = bool(sigs)
+        for path_str, (status, signer) in sigs.items():
+            k = _key(Path(path_str))
+            sig_text = status + (f" — {signer}" if signer else "")
+            if k in findings:
+                finding = findings[k]
+                finding.signer = sig_text
+                if status != "Valid":
+                    finding.escalate(
+                        f"Authenticode signature is '{status}'"
+                        + (f" ({signer})" if signer else "")
+                        + " — a genuine system file would carry a valid Microsoft signature")
+                elif "microsoft" in signer.lower():
+                    finding.add(finding.severity,
+                                f"Authenticode signature is valid (signed by {signer}) — the "
+                                "content looks genuine; the name/location is the anomaly")
+                elif signer:
+                    finding.add(finding.severity,
+                                f"validly signed, but not by Microsoft: {signer}")
+            elif k in canonical_targets and status != "Valid":
+                cpath = Path(path_str)
+                cname = cpath.name
+                finding = ThreatFinding(
+                    path=cpath, name=cname, severity="Critical",
+                    canonical_path=str(cpath),
+                    comparison="The canonical system copy itself failed verification",
+                    signer=sig_text)
+                finding.add("Critical",
+                            f"the system binary at its legitimate location failed Authenticode "
+                            f"verification ('{status}') — possible tampering/replacement")
+                findings[k] = finding
+
+    result.findings = sorted(findings.values(),
+                             key=lambda x: (-SEVERITY_RANK.get(x.severity, 0), str(x.path)))
+    result.elapsed = time.time() - started
+    return result
+
+
+def system_result_to_dict(r: SystemScanResult) -> dict:
+    return {
+        "root": str(r.root), "total_files": r.total_files,
+        "executable_files": r.executable_files,
+        "elapsed_s": round(r.elapsed, 2),
+        "signatures_checked": r.signatures_checked,
+        "severity_counts": r.severity_counts,
+        "findings": [
+            {"path": str(f.path), "name": f.name, "severity": f.severity,
+             "reasons": f.reasons, "canonical_path": f.canonical_path,
+             "comparison": f.comparison, "sha256": f.sha256,
+             "signer": f.signer, "related": f.related}
+            for f in r.findings],
+        "errors": r.errors,
+    }
 
 
 # --------------------------------------------------------------------------
@@ -747,10 +1401,10 @@ def _recycle_windows(paths: list[str]) -> bool:
 # --------------------------------------------------------------------------
 
 def run_cli(args: argparse.Namespace) -> int:
-    if not args.path:
+    if not args.path and not args.system_scan:
         print("error: give a root folder, e.g.  file_sieve.py C:\\Photos", file=sys.stderr)
         return 2
-    root = Path(args.path).absolute()
+    root = Path(args.path).absolute() if args.path else system_drive_root()
     if not root.is_dir():
         print(f"Not a folder: {root}", file=sys.stderr)
         return 2
@@ -762,6 +1416,45 @@ def run_cli(args: argparse.Namespace) -> int:
     def progress(stage, done, total):
         if total:
             print(f"\r{stage}: {done}/{total}", end="", flush=True)
+
+    if args.system_scan:
+        try:
+            sresult = scan_system_drive(root, verify_signatures=not args.no_signature_check,
+                                        progress=progress)
+        except ScanCancelled:
+            print("\nCancelled.")
+            return 130
+        print()
+        counts = sresult.severity_counts
+        print(f"System scan of {root}: {sresult.total_files:,} files, "
+              f"{sresult.executable_files:,} executables/binaries in {sresult.elapsed:.1f}s")
+        print(f"Potential threats: {len(sresult.findings)} "
+              f"(Critical {counts.get('Critical', 0)}, High {counts.get('High', 0)}, "
+              f"Medium {counts.get('Medium', 0)}, Low {counts.get('Low', 0)})"
+              + (" — Authenticode signatures checked" if sresult.signatures_checked else ""))
+        print(f"Permission/read errors while walking: {len(sresult.errors) + sresult.dropped_errors}")
+        for f in sresult.findings:
+            print(f"\n[{f.severity}] {f.path}")
+            for reason in f.reasons:
+                print(f"    - {reason}")
+            if f.comparison:
+                print(f"    comparison: {f.comparison}")
+            if f.canonical_path:
+                print(f"    genuine file should be: {f.canonical_path}")
+            if f.signer:
+                print(f"    signature: {f.signer}")
+            if f.sha256:
+                print(f"    sha256: {f.sha256}")
+        if args.json:
+            payload = system_result_to_dict(sresult)
+            Path(args.json).write_text(json.dumps(payload, indent=2), encoding="utf-8")
+            print(f"\nWrote {args.json}")
+        if sresult.findings:
+            print("\nThese are potential threats to investigate — a finding is a file "
+                  "mimicking a system filename, not proof of malware. Check the "
+                  "comparison/signature notes, or quarantine suspects from the GUI's "
+                  "Threats tab (Recycle Bin).")
+        return 0
 
     protector = Protector(root) if not args.no_protect else None
     try:
@@ -893,6 +1586,8 @@ class FileSieveApp:
         self.plan: list[PlanEntry] = []
         self.selected_dupes: set[str] = set()
         self.selected_empty: set[str] = set()
+        self.threat_result: SystemScanResult | None = None
+        self._item_threat: dict[str, ThreatFinding] = {}
         self.keeper_paths: set[str] = set()
         self.last_manifest: Path | None = None
         self._item_file: dict[str, FileInfo] = {}
@@ -908,6 +1603,7 @@ class FileSieveApp:
         self.var_mode = tkv.StringVar(value="By category")
         self.var_find_dupes = tkv.BooleanVar(value=True)
         self.var_find_empty = tkv.BooleanVar(value=True)
+        self.var_system_scan = tkv.BooleanVar(value=False)
         self.var_protect = tkv.BooleanVar(value=True)
         self.var_hidden = tkv.BooleanVar(value=False)
         self.var_organize = tkv.BooleanVar(value=True)
@@ -1005,6 +1701,10 @@ class FileSieveApp:
             tree.tag_configure("group", foreground=c["heading_fg"], font=("Segoe UI", 10, "bold"))
             tree.tag_configure("odd", background=c["tree_alt"])
             tree.tag_configure("even", background=c["tree_bg"])
+            tree.tag_configure("crit", foreground=c["bad"], font=("Segoe UI", 10, "bold"))
+            tree.tag_configure("high", foreground=c["warn"], font=("Segoe UI", 10, "bold"))
+            tree.tag_configure("med", foreground=c["tree_fg"])
+            tree.tag_configure("lowt", foreground=c["muted"])
 
     def _toggle_theme(self):
         self.theme_name = "light" if self.theme_name == "dark" else "dark"
@@ -1051,6 +1751,10 @@ class FileSieveApp:
         self.btn_scan.pack(side="left")
         self.btn_cancel = ttk.Button(row1, text="Cancel", command=self._cancel, state="disabled")
         self.btn_cancel.pack(side="left", padx=(8, 0))
+        self.chk_system = ttk.Checkbutton(
+            row1, text="🛡 Hunt fake system files (whole drive)", variable=self.var_system_scan,
+            command=self._on_system_toggle)
+        self.chk_system.pack(side="left", padx=(14, 0))
 
         prog_row = ttk.Frame(card, style="Surface.TFrame")
         prog_row.pack(fill="x", pady=(10, 0))
@@ -1162,6 +1866,34 @@ class FileSieveApp:
              ("count", "Folders", 90), ("status", "Status", 240)], height=14)
         self.tree_empty.bind("<Double-1>", self._toggle_empty_row)
 
+        # --- Threats tab (fake system files)
+        tab_threats = ttk.Frame(self.notebook, style="Surface.TFrame", padding=10)
+        self.tab_threats = tab_threats
+        self.notebook.add(tab_threats, text="⚠ Threats")
+        bar_t = ttk.Frame(tab_threats, style="Surface.TFrame")
+        bar_t.pack(fill="x", pady=(0, 8))
+        self.lbl_threats = ttk.Label(
+            bar_t, style="Muted.TLabel",
+            text="Tick “Hunt fake system files (whole drive)” above, then Sift files.")
+        self.lbl_threats.pack(side="left")
+        self.btn_threat_delete = ttk.Button(bar_t, text="Delete selected…", style="Danger.TButton",
+                                            command=self._delete_threat, state="disabled")
+        self.btn_threat_delete.pack(side="right")
+        self.btn_threat_reveal = ttk.Button(bar_t, text="Reveal in Explorer",
+                                            command=self._reveal_threat, state="disabled")
+        self.btn_threat_reveal.pack(side="right", padx=(6, 0))
+        ttk.Button(bar_t, text="Export report…", command=self._export_threats).pack(side="right", padx=(6, 0))
+        ttk.Button(bar_t, text="Copy summary", command=self._copy_threat_summary).pack(side="right", padx=(6, 0))
+        self.tree_threats = self._make_tree(tab_threats,
+            [("sev", "Severity", 95), ("name", "File", 230), ("path", "Path", 450),
+             ("comparison", "Comparison vs genuine system copy", 380),
+             ("signature", "Signature", 280)], height=10)
+        self.tree_threats.bind("<<TreeSelect>>", lambda _e: self._show_threat_details())
+        self.txt_threat_details = tk.Text(tab_threats, wrap="word", relief="flat", borderwidth=0,
+                                          font=("Consolas", 10), padx=10, pady=8, height=5)
+        self.txt_threat_details._role = "log"
+        self.txt_threat_details.pack(fill="x", pady=(8, 0))
+
         # --- Protected tab
         tab_prot = ttk.Frame(self.notebook, style="Surface.TFrame", padding=10)
         self.notebook.add(tab_prot, text="🛡 Protected")
@@ -1222,6 +1954,16 @@ class FileSieveApp:
         root = self.var_root.get().strip()
         return (Path(root).absolute() / "_Organized") if root else None
 
+    def _on_system_toggle(self):
+        if self.var_system_scan.get():
+            self.var_root.set(str(system_drive_root()))
+            self.notebook.select(self.tab_threats)
+            self._log("Whole-drive fake-system-file hunt armed: root set to "
+                      f"{system_drive_root()}. Press “Sift files” — this walks every "
+                      "executable/library on the drive, compares contents against the genuine "
+                      "system copies, and verifies signatures of anything suspicious. "
+                      "It can take a while on a full drive.")
+
     def _browse_root(self):
         chosen = self._filedialog.askdirectory(title="Choose the root folder to sift")
         if chosen:
@@ -1243,6 +1985,10 @@ class FileSieveApp:
             self._messagebox.showwarning("Pick a folder",
                                          "Choose a root folder that exists first.")
             return
+        if self.var_system_scan.get():
+            self._start_threat_scan(root)
+            return
+        self.progress.configure(mode="determinate", maximum=100)
         self.cancel_event = threading.Event()
         self._set_busy(True)
         self.progress.configure(value=0)
@@ -1274,6 +2020,30 @@ class FileSieveApp:
         self.worker.start()
         self._log(f"Sifting {root} …")
 
+    def _start_threat_scan(self, root: str):
+        self.cancel_event = threading.Event()
+        self._set_busy(True)
+        self.progress.configure(mode="determinate", maximum=100, value=0)
+        self.lbl_stats.configure(text="")
+        self._clear_trees()
+        self.lbl_threats.configure(text="Scanning the whole drive for fake system files…")
+
+        def worker():
+            def progress(stage, done, total):
+                self.events.put(("progress_text", stage))
+            try:
+                result = scan_system_drive(root, verify_signatures=True,
+                                           progress=progress, cancel=self.cancel_event)
+                self.events.put(("threat_done", result))
+            except ScanCancelled:
+                self.events.put(("scan_cancelled", None))
+            except Exception as exc:
+                self.events.put(("error", f"{type(exc).__name__}: {exc}"))
+
+        self.worker = threading.Thread(target=worker, daemon=True)
+        self.worker.start()
+        self._log(f"Hunting fake system files across {root} …")
+
     def _poll_events(self):
         try:
             while True:
@@ -1283,6 +2053,20 @@ class FileSieveApp:
                     _, stage, pct = event
                     self.progress.configure(value=pct)
                     self.lbl_status.configure(text=f"{stage} — {pct}%")
+                elif kind == "progress_text":
+                    _, stage = event
+                    if self.progress.cget("mode") != "indeterminate":
+                        self.progress.configure(mode="indeterminate")
+                        self.progress.start(12)
+                    self.lbl_status.configure(text=stage)
+                elif kind == "threat_done":
+                    self.progress.stop()
+                    self._set_busy(False)
+                    self.progress.configure(mode="determinate", maximum=100, value=100)
+                    self.lbl_status.configure(text="Done")
+                    self.threat_result = event[1]
+                    self.result = None
+                    self._show_threat_result()
                 elif kind == "scan_done":
                     self._set_busy(False)
                     self.progress.configure(value=100)
@@ -1290,6 +2074,8 @@ class FileSieveApp:
                     self.result = event[1]
                     self._show_result()
                 elif kind == "scan_cancelled":
+                    self.progress.stop()
+                    self.progress.configure(mode="determinate", maximum=100)
                     self._set_busy(False)
                     self.lbl_status.configure(text="Cancelled")
                     self._log("Scan cancelled.")
@@ -1298,6 +2084,8 @@ class FileSieveApp:
                     _, fn = event
                     fn()
                 elif kind == "error":
+                    self.progress.stop()
+                    self.progress.configure(mode="determinate", maximum=100)
                     self._set_busy(False)
                     self.lbl_status.configure(text="Error")
                     self._log(f"ERROR: {event[1]}")
@@ -1312,13 +2100,18 @@ class FileSieveApp:
                 tree.delete(item)
         self._item_file.clear()
         self._item_empty.clear()
+        self._item_threat.clear()
         self.selected_dupes.clear()
         self.selected_empty.clear()
         self.keeper_paths.clear()
         self.plan = []
+        self.threat_result = None
         self.btn_delete.configure(state="disabled")
         self.btn_delete_empty.configure(state="disabled")
         self.btn_apply_org.configure(state="disabled")
+        self.btn_threat_delete.configure(state="disabled")
+        self.btn_threat_reveal.configure(state="disabled")
+        self.txt_threat_details.delete("1.0", "end")
 
     def _show_result(self):
         r = self.result
@@ -1754,6 +2547,173 @@ class FileSieveApp:
         else:
             self._set_busy(False)
 
+    # ------------------------------------------------------------- threats UI
+    def _threat_summary_text(self, r: SystemScanResult) -> str:
+        c = r.severity_counts
+        return (f"{len(r.findings)} potential threat(s) — Critical {c.get('Critical', 0)} · "
+                f"High {c.get('High', 0)} · Medium {c.get('Medium', 0)} · Low {c.get('Low', 0)}"
+                + (" · signatures checked" if r.signatures_checked else ""))
+
+    def _show_threat_result(self):
+        r = self.threat_result
+        if r is None:
+            return
+        self.lbl_stats.configure(
+            text=f"System scan: {r.total_files:,} files  •  {r.executable_files:,} executables/binaries  •  "
+                 f"{len(r.findings)} potential threats  •  "
+                 f"{len(r.errors) + r.dropped_errors} walk errors  •  {r.elapsed:.1f}s")
+        self.lbl_threats.configure(text=self._threat_summary_text(r))
+        for lbl in (self.lbl_dupes, self.lbl_org, self.lbl_empty):
+            lbl.configure(text="— (run a normal scan for this tab)")
+        self._log(f"System scan complete: {r.total_files:,} files, {r.executable_files:,} "
+                  f"executables checked, {len(r.findings)} potential threat(s), "
+                  f"{len(r.errors) + r.dropped_errors} walk error(s) in {r.elapsed:.1f}s")
+        for f in r.findings[:25]:
+            self._log(f"  [{f.severity}] {f.path}")
+        if len(r.findings) > 25:
+            self._log(f"  …and {len(r.findings) - 25} more — see the Threats tab / export the report.")
+        sev_tag = {"Critical": "crit", "High": "high", "Medium": "med", "Low": "lowt"}
+        tree = self.tree_threats
+        for item in tree.get_children():
+            tree.delete(item)
+        self._item_threat.clear()
+        stripe = 0
+        for f in r.findings:
+            stripe += 1
+            iid = f"t{stripe}"
+            self._item_threat[iid] = f
+            tree.insert("", "end", iid=iid,
+                        values=(f.severity, f.name, str(f.path),
+                                f.comparison or (f.reasons[0] if f.reasons else ""),
+                                f.signer or "—"),
+                        tags=(sev_tag.get(f.severity, "med"), "odd" if stripe % 2 else "even"))
+        if not r.findings:
+            self._log("No files mimicking system filenames were found. 🎉")
+
+    def _selected_threat(self) -> ThreatFinding | None:
+        sel = self.tree_threats.selection()
+        return self._item_threat.get(sel[0]) if sel else None
+
+    def _show_threat_details(self):
+        f = self._selected_threat()
+        self.btn_threat_delete.configure(state="normal" if f and not self._busy else "disabled")
+        self.btn_threat_reveal.configure(state="normal" if f and not self._busy else "disabled")
+        box = self.txt_threat_details
+        box.delete("1.0", "end")
+        if f is None:
+            return
+        lines = [f"[{f.severity}] {f.path}", ""]
+        lines += [f"  - {reason}" for reason in f.reasons]
+        if f.comparison:
+            lines.append(f"Comparison: {f.comparison}")
+        if f.canonical_path:
+            lines.append(f"Genuine file should be: {f.canonical_path}")
+        if f.sha256:
+            lines.append(f"SHA-256: {f.sha256}")
+        if f.signer:
+            lines.append(f"Signature: {f.signer}")
+        if f.related:
+            lines.append("Same content also at:")
+            lines += [f"  = {p}" for p in f.related]
+        box.insert("end", "\n".join(lines))
+
+    def _reveal_threat(self):
+        f = self._selected_threat()
+        if f is None:
+            return
+        try:
+            if os.name == "nt":
+                import subprocess
+                subprocess.Popen(["explorer", f"/select,{f.path}"])
+            else:
+                os.startfile(str(f.path.parent))  # type: ignore[attr-defined]
+        except OSError as exc:
+            self._log(f"  ! Could not reveal {f.path}: {exc}")
+
+    def _delete_threat(self):
+        f = self._selected_threat()
+        if f is None:
+            return
+        if self.var_dry_run.get():
+            self._log(f"[dry run] would delete suspected file: {f.path}")
+            self._messagebox.showinfo(
+                "Dry run",
+                f"Preview only — this suspected file would be sent to the Recycle Bin:\n{f.path}\n\n"
+                "Untick “Preview only” to really delete it.")
+            return
+        if not self._messagebox.askyesno(
+                "Delete suspected file?",
+                f"Send this suspected fake system file to the Recycle Bin?\n\n{f.path}\n\n"
+                f"Severity: {f.severity}\n"
+                + ("\n".join(f"• {r}" for r in f.reasons[:4]))
+                + "\n\nOnly this file is touched — genuine system copies elsewhere are "
+                  "never deleted by this action. You can restore it from the Recycle Bin "
+                  "if it turns out to be legitimate."):
+            return
+        self._set_busy(True)
+        path, finding = f.path, f
+
+        def worker():
+            deleted, errors = delete_files([path], mode="recycle")
+            self.events.put(("op_done", lambda: self._after_delete_threat(finding, deleted, errors)))
+
+        threading.Thread(target=worker, daemon=True).start()
+        self._log(f"Sending suspected file to the Recycle Bin: {path}")
+
+    def _after_delete_threat(self, finding, deleted, errors):
+        for e in errors:
+            self._log(f"  ! {e}")
+        if deleted:
+            self._log(f"Deleted (Recycle Bin): {finding.path}")
+            if self.threat_result is not None and finding in self.threat_result.findings:
+                self.threat_result.findings.remove(finding)
+                self.lbl_threats.configure(text=self._threat_summary_text(self.threat_result))
+            for iid, f in list(self._item_threat.items()):
+                if f is finding:
+                    self.tree_threats.delete(iid)
+                    del self._item_threat[iid]
+            self.txt_threat_details.delete("1.0", "end")
+            self.btn_threat_delete.configure(state="disabled")
+            self.btn_threat_reveal.configure(state="disabled")
+        self.lbl_status.configure(text="Done")
+
+    def _copy_threat_summary(self):
+        r = self.threat_result
+        if r is None or not r.findings:
+            self._messagebox.showinfo("Nothing to copy", "Run a system scan first.")
+            return
+        lines = [self._threat_summary_text(r), f"Root: {r.root}", ""]
+        for f in r.findings:
+            lines.append(f"[{f.severity}] {f.path} — {f.comparison or f.reasons[0]}")
+        self.root.clipboard_clear()
+        self.root.clipboard_append("\n".join(lines))
+        self._log("Threat summary copied to the clipboard.")
+
+    def _export_threats(self):
+        r = self.threat_result
+        if r is None:
+            self._messagebox.showinfo("Nothing to export", "Run a system scan first.")
+            return
+        chosen = self._filedialog.asksaveasfilename(
+            title="Export threat report", initialfile="file-sieve-threat-report.json",
+            defaultextension=".json",
+            filetypes=[("JSON report", "*.json"), ("Text report", "*.txt")])
+        if not chosen:
+            return
+        if chosen.lower().endswith(".txt"):
+            lines = [self._threat_summary_text(r), f"Root: {r.root}", ""]
+            for f in r.findings:
+                lines += [f"[{f.severity}] {f.path}"] + [f"    - {x}" for x in f.reasons]
+                if f.comparison:
+                    lines.append(f"    comparison: {f.comparison}")
+                if f.signer:
+                    lines.append(f"    signature: {f.signer}")
+            Path(chosen).write_text("\n".join(lines), encoding="utf-8")
+        else:
+            Path(chosen).write_text(
+                json.dumps(system_result_to_dict(r), indent=2), encoding="utf-8")
+        self._log(f"Threat report exported to {chosen}")
+
     # ------------------------------------------------------------- protected UI
     def _populate_protected(self):
         tree = self.tree_prot
@@ -1803,9 +2763,15 @@ def main(argv=None) -> int:
     parser.add_argument("--apply", action="store_true", help="Actually move files (default: dry run)")
     parser.add_argument("--limit", type=int, default=0, help="Only print this many plan entries")
     parser.add_argument("--undo", action="store_true", help="Undo the last organize run into --dest")
+    parser.add_argument("--system-scan", action="store_true",
+                        help="Hunt the whole drive (default: system drive, C:) for executables "
+                             "mimicking genuine system filenames; compares content against the "
+                             "real system copies and reports potential threats")
+    parser.add_argument("--no-signature-check", action="store_true",
+                        help="Skip Authenticode signature verification in --system-scan")
     args = parser.parse_args(argv)
 
-    if args.path or args.organize or args.undo or args.delete_empty_trees:
+    if args.path or args.organize or args.undo or args.delete_empty_trees or args.system_scan:
         return run_cli(args)
 
     import tkinter as tk
