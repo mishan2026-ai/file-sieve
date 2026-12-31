@@ -119,8 +119,51 @@ class TestOrganize(SieveCase):
         self.assertEqual(fs.category_for(Path("a.tar.gz")), "ZIPs")
         self.assertEqual(fs.category_for(Path("pic.PNG")), "Images")
         self.assertEqual(fs.category_for(Path("notes.docx")), "Docs")
-        self.assertEqual(fs.category_for(Path("song.mp3")), "Audio")
+        self.assertEqual(fs.category_for(Path("song.mp3")), "Music")
+        self.assertEqual(fs.category_for(Path("note.wav")), "Voice")     # not with the songs
+        self.assertEqual(fs.category_for(Path("memo.amr")), "Voice")
+        self.assertEqual(fs.category_for(Path("voice.opus")), "Voice")
+        self.assertEqual(fs.category_for(Path("anim.gif")), "GIFs")      # not with still photos
+        self.assertEqual(fs.category_for(Path("book.epub")), "Ebooks")
+        self.assertEqual(fs.category_for(Path("font.ttf")), "Fonts")
+        self.assertEqual(fs.category_for(Path("data.sqlite")), "Databases")
+        self.assertEqual(fs.category_for(Path("ubuntu.iso")), "Disc Images")
         self.assertEqual(fs.category_for(Path("mystery.xyz")), "Other")
+
+    def test_organize_folder_sources_and_other(self):
+        cases = [
+            # (src, expected folder) — provenance is preserved, not flattened
+            (self.root / "WhatsApp/Media/WhatsApp Images/IMG-20240101-WA0001.jpg", "Images/WhatsApp"),
+            (self.root / "elsewhere/VID-20240202-WA0007.mp4", "Video/WhatsApp"),
+            (self.root / "WhatsApp/Media/WhatsApp Voice Notes/PTT-20240101.opus", "Voice/WhatsApp"),
+            (self.root / "Telegram/Telegram Audio/song.mp3", "Music/Telegram"),
+            (self.root / "DCIM/Camera/IMG_1234.JPG", "Images/Camera Roll"),
+            (self.root / "Pictures/Screenshots/Screenshot (3).png", "Images/Screenshots"),
+            (self.root / "random/Screenshot_2024-01-01.png", "Images/Screenshots"),
+            (self.root / "anywhere/PXL_20240101.jpg", "Images/Camera Roll"),
+            (self.root / "random/photo.jpg", "Images"),                 # no source -> plain category
+            (self.root / "random/mystery.xyz", "Other/XYZ"),            # Other split by extension
+            (self.root / "random/noext", "Other/NO_EXT"),
+            (self.root / "x/anim.gif", "GIFs"),
+            (self.root / "Voice Recorder/recording.wav", "Voice"),      # voice context, no app source
+            (self.root / "WhatsApp/Media/WhatsApp Voice Notes/note.mp3", "Voice/WhatsApp"),
+        ]
+        for src, expected in cases:
+            self.assertEqual(fs.organize_folder(src), expected, src)
+        # Extension mode stays purely mechanical.
+        self.assertEqual(fs.organize_folder(self.root / "WhatsApp/x.jpg", mode="extension"), "JPG")
+
+    def test_plan_uses_source_subfolders(self):
+        wa = self.write("WhatsApp/Media/WhatsApp Images/IMG-20240101-WA0001.jpg", b"wa")
+        shot = self.write("Pictures/Screenshots/Screenshot (1).png", b"ss")
+        mystery = self.write("random/mystery.xyz", b"?")
+        dest = self.root / "Sorted"
+        files = [fs.FileInfo(f, f.stat().st_size, f.stat().st_mtime) for f in (wa, shot, mystery)]
+        plan = fs.build_plan(files, dest)
+        by_src = {str(e.src): e.dst for e in plan}
+        self.assertEqual(by_src[str(wa)], dest / "Images" / "WhatsApp" / "IMG-20240101-WA0001.jpg")
+        self.assertEqual(by_src[str(shot)], dest / "Images" / "Screenshots" / "Screenshot (1).png")
+        self.assertEqual(by_src[str(mystery)], dest / "Other" / "XYZ" / "mystery.xyz")
 
     def test_plan_skips_protected_and_never_overwrites(self):
         keep = self.write("a/report.pdf", b"1")

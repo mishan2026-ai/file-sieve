@@ -46,6 +46,7 @@ import hashlib
 import json
 import os
 import queue
+import re
 import shutil
 import sys
 import threading
@@ -59,16 +60,32 @@ from pathlib import Path
 # Categorisation
 # --------------------------------------------------------------------------
 
+# Categories are deliberately finer than "Audio"/"Other" dumps:
+#  * GIFs are animated — never mixed with still photos (Images).
+#  * Music (songs: mp3/flac/aac/ogg…) is separated from Voice (recordings:
+#    wav/amr/opus/m4a voice notes…). This is an extension-based heuristic —
+#    "By extension" mode is the purely mechanical alternative.
+#  * Fonts/Ebooks/Databases/Disc Images keep those file types out of Other,
+#    and whatever still lands in Other is subfoldered by extension
+#    (Other/XYZ/…, Other/NO_EXT/…) instead of one flat dumping ground.
 CATEGORIES: list[tuple[str, set[str]]] = [
-    ("Images", {".jpg", ".jpeg", ".png", ".gif", ".webp", ".bmp", ".svg", ".tif", ".tiff",
+    ("Images", {".jpg", ".jpeg", ".png", ".webp", ".bmp", ".svg", ".tif", ".tiff",
                 ".heic", ".heif", ".avif", ".ico", ".raw", ".cr2", ".nef", ".arw", ".dng"}),
+    ("GIFs", {".gif"}),
     ("PDFs", {".pdf"}),
-    ("ZIPs", {".zip", ".rar", ".7z", ".tar", ".gz", ".tgz", ".bz2", ".xz", ".lz4", ".iso",
-              ".dmg", ".cab", ".arj"}),
-    ("Audio", {".mp3", ".wav", ".flac", ".ogg", ".m4a", ".aac", ".opus", ".aiff", ".wma"}),
+    ("ZIPs", {".zip", ".rar", ".7z", ".tar", ".gz", ".tgz", ".bz2", ".xz", ".lz4",
+              ".cab", ".arj"}),
+    ("Disc Images", {".iso", ".img", ".dmg", ".toast"}),
+    ("Music", {".mp3", ".flac", ".ogg", ".aac", ".wma", ".aiff", ".aif", ".alac",
+               ".ape", ".wv", ".mka"}),
+    ("Voice", {".wav", ".wave", ".amr", ".opus", ".oga", ".m4a", ".caf", ".voc",
+               ".dvf", ".msv"}),
     ("Video", {".mp4", ".mkv", ".avi", ".mov", ".wmv", ".webm", ".flv", ".m4v", ".mpg", ".mpeg"}),
     ("Docs", {".doc", ".docx", ".txt", ".md", ".rtf", ".odt", ".pages", ".xls", ".xlsx", ".csv",
-              ".ods", ".ppt", ".pptx", ".odp", ".key", ".epub", ".mobi"}),
+              ".ods", ".ppt", ".pptx", ".odp", ".key"}),
+    ("Ebooks", {".epub", ".mobi", ".azw3", ".ibooks"}),
+    ("Fonts", {".ttf", ".otf", ".woff", ".woff2", ".eot"}),
+    ("Databases", {".db", ".sqlite", ".sqlite3", ".mdb", ".accdb"}),
     ("Code", {".py", ".js", ".ts", ".tsx", ".jsx", ".html", ".htm", ".css", ".java", ".c", ".h",
               ".cpp", ".hpp", ".cs", ".rs", ".go", ".rb", ".php", ".sh", ".ps1", ".json", ".yaml",
               ".yml", ".toml", ".xml", ".sql", ".vue", ".kt", ".swift"}),
@@ -114,6 +131,47 @@ def extension_label(path: Path) -> str:
         return "TAR.GZ"
     suffix = path.suffix.lower().lstrip(".")
     return suffix.upper() if suffix else "NO_EXT"
+
+
+# Files carry their provenance in their path and name: WhatsApp exports are
+# "IMG-20240101-WA0001.jpg" under a WhatsApp folder, camera photos are
+# IMG_1234 / PXL_… under DCIM, screenshots say so in folder and filename.
+# When a source is recognisable, organizing keeps files grouped by it
+# (Images/WhatsApp/, Images/Screenshots/, Images/Camera Roll/, …) instead
+# of flattening everything into one undifferentiated Images folder.
+_WHATSAPP_NAME_RE = re.compile(r"^(img|vid|ptt|aud|doc|stk)-.*-wa\d*(?=\.|$)")
+_SCREENSHOT_NAME_RE = re.compile(r"^(screenshot|screen shot|screen capture|screencapture)[ _\-(\[]")
+_CAMERA_NAME_RE = re.compile(
+    r"^(img[_-]\d{3,}|dsc[_-]?\d|pxl_\d|mvimg_|sam_|sdc2|wp_\d|dscn\d|\d{8}_\d{6})")
+
+
+def detect_source(path: Path) -> str | None:
+    """Best-effort provenance label from path components + filename pattern.
+
+    Returns "WhatsApp" / "Telegram" / "Signal" / "Screenshots" /
+    "Camera Roll", or None when nothing recognisable applies.
+    """
+    parts = [str(p).lower() for p in path.parts]
+    name = path.name.lower()
+    if any("whatsapp" in p for p in parts) or _WHATSAPP_NAME_RE.match(name):
+        return "WhatsApp"
+    if any("telegram" in p for p in parts):
+        return "Telegram"
+    if any("signal" in p and "messenger" in p or p.strip() == "signal" for p in parts):
+        return "Signal"
+    if any("screenshot" in p for p in parts) or _SCREENSHOT_NAME_RE.match(name):
+        return "Screenshots"
+    if any(p.strip() in ("dcim", "camera roll") or "camera roll" in p for p in parts) \
+            or _CAMERA_NAME_RE.match(name):
+        return "Camera Roll"
+    return None
+
+
+def _is_voice_context(path: Path) -> bool:
+    """Voice-note clues: recorder/message folders or WhatsApp PTT- names."""
+    parts = [str(p).lower() for p in path.parts]
+    name = path.name.lower()
+    return any("voice" in p for p in parts) or name.startswith("ptt-")
 
 
 def human_size(n: float) -> str:
@@ -1559,6 +1617,29 @@ def _free_destination(dst: Path, used: set[str]) -> Path:
         n += 1
 
 
+def organize_folder(src: Path, mode: str = "category") -> str:
+    """Destination subfolder (relative) for a file under the organize root.
+
+    Category mode: `<Category>[/<Source>]` — e.g. `Images/WhatsApp`,
+    `Images/Screenshots`, `Voice/WhatsApp`, `GIFs/Camera Roll` — with
+    `Other` subfoldered by extension (`Other/XYZ`, `Other/NO_EXT`) so
+    unrelated leftovers never pile into one flat folder. Extension mode is
+    purely mechanical: just the extension label.
+    """
+    if mode != "category":
+        return extension_label(src)
+    base = category_for(src)
+    if base in ("Music", "Voice") and _is_voice_context(src):
+        base = "Voice"  # voice notes stay with voice notes, whatever the codec
+    source = detect_source(src)
+    if base == "Other":
+        folder = f"Other/{extension_label(src)}"
+        return f"{folder}/{source}" if source else folder
+    if source and base != "Code":
+        return f"{base}/{source}"
+    return base
+
+
 def build_plan(files: list[FileInfo], dest_root: str | Path, mode: str = "category",
                protected: dict[str, str] | None = None,
                exclude_protected: bool = True) -> list[PlanEntry]:
@@ -1572,7 +1653,7 @@ def build_plan(files: list[FileInfo], dest_root: str | Path, mode: str = "catego
             plan.append(PlanEntry(src, None, f.category, "Skip",
                                   f"Protected — {protected[str(src)]}"))
             continue
-        folder = category_for(src) if mode == "category" else extension_label(src)
+        folder = organize_folder(src, mode)
         dst = _free_destination(dest_root / folder / src.name, used)
         if _key(dst) == _key(src.absolute()):
             plan.append(PlanEntry(src, None, folder, "Skip", "Already in place"))

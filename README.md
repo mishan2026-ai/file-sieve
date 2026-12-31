@@ -2,8 +2,10 @@
 
 A lightweight (Python standard library only — nothing to install) tool that
 sifts a folder tree looking for **duplicate files** and can **tidy loose
-files into type folders** (`Images`, `PDFs`, `ZIPs`, `Docs`, `Audio`,
-`Video`, `Code`, `Other`), delete whole **empty folder trees**, and hunt an
+files into type folders** (`Images`, `GIFs`, `PDFs`, `ZIPs`, `Docs`, `Music`,
+`Voice`, `Video`, `Ebooks`, `Fonts`, `Databases`, `Disc Images`, `Code`,
+`Other/<EXT>` — with source subfolders like `Images/WhatsApp`), delete whole
+**empty folder trees**, and hunt an
 entire drive for **fake system files** (executables mimicking `svchost.exe`
 & friends) — while refusing to touch files that belong to an application,
 so nothing breaks.
@@ -37,7 +39,17 @@ or double-click `run.bat`. Python 3.10+ on Windows/macOS/Linux.
 4. **Organize by type tab** — the full move plan (`from → to`) before
    anything moves. **Apply plan…** moves files (never overwriting —
    collisions become `name (1).ext`), and **Undo last organize** puts
-   everything back from the saved manifest.
+   everything back from the saved manifest. Categories are fine-grained:
+   `GIFs` never mix with still `Images`; songs go to `Music` (mp3/flac/…)
+   while recordings/voice notes go to `Voice` (wav/amr/opus/m4a…); and
+   provenance is preserved — files recognisably from **WhatsApp**
+   (`…\WhatsApp\…`, `IMG-…-WA…` names), **Telegram**, **Screenshots**
+   (folder or `Screenshot_…` names) or your **Camera Roll** (`DCIM`,
+   `IMG_…`/`PXL_…` names) land in e.g. `Images/WhatsApp/`,
+   `Images/Screenshots/`, `Voice/WhatsApp/` instead of being flattened
+   together. Anything still unrecognised goes to `Other/<EXT>/` rather
+   than one flat `Other/` dump. (*By extension* mode remains the purely
+   mechanical alternative.)
 5. **Empty folders tab** — whole *empty trees*: subtrees containing no files
    at all, however deep (`Old\2021\a\b\c` counts as one tree). Tick trees
    and **Delete selected trees…** removes each entire tree bottom-up.
@@ -52,6 +64,28 @@ or double-click `run.bat`. Python 3.10+ on Windows/macOS/Linux.
    files. See “Fake-system-file hunt” below.
 7. **🛡 Protected tab** — every file Sieve refused to touch, and why.
 8. **Log tab** — everything that happened, including dry-run intentions.
+
+## How duplicate detection decides uniqueness
+
+A file is only ever called a duplicate when its **bytes are identical** to
+another file's — names, timestamps and folder locations are irrelevant.
+Three stages keep it fast on huge trees:
+
+1. **Group by exact size.** Files with a unique size are unique, full stop —
+   never opened.
+2. **Partial hash.** For files ≤256 KB the whole file is SHA-256-hashed
+   directly; larger files are hashed over their first + last 64 KB, which
+   splits almost every same-size group cheaply.
+3. **Full SHA-256** of the survivors. Only full-hash collisions are reported
+   as duplicate groups (one copy is the keeper; the rest are duplicates).
+
+Consequences, by design: two files differing by a single byte are *unique*,
+however similar they look; two files with identical content under different
+names *are* duplicates; metadata differences (timestamps, author) don't
+count either way. Zero-byte files all hash identically and group together.
+Near-duplicates (recompressed photos, edited documents) are **not** detected
+— that would need perceptual hashing, a different tool. `--min-mb` excludes
+small files from grouping entirely.
 
 ## How apps are kept safe
 
