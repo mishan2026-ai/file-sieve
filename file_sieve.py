@@ -665,22 +665,25 @@ CRITICAL_PROCESSES = {
     "securityhealthservice.exe", "sgrmbroker.exe",
 }
 _register(CRITICAL_PROCESSES, _WIN_DIRS, "critical")
-_register(["explorer.exe"], ("{W}",), "critical")
+_register(["explorer.exe"], ("{W}", "{W}\\SysWOW64"), "critical")
 _register(["trustedinstaller.exe", "tiworker.exe"], ("{W}\\servicing",), "critical")
 _register(["wmiprvse.exe"], ("{W}\\System32\\wbem", "{W}\\SysWOW64\\wbem"), "critical")
 _register(["msmpeng.exe", "nissrv.exe", "mpcmdrun.exe"],
           ("Program Files\\Windows Defender", "Program Files (x86)\\Windows Defender",
            "Program Files\\Windows Defender\\Platform\\*",
-           "Program Files (x86)\\Windows Defender\\Platform\\*"), "critical")
+           "Program Files (x86)\\Windows Defender\\Platform\\*",
+           # Modern Defender keeps versioned platform copies here:
+           "ProgramData\\Microsoft\\Windows Defender\\Platform\\*"), "critical")
 _register(["securityhealthservice.exe", "securityhealthsystray.exe"],
           ("{W}\\System32", "{W}\\SysWOW64",
-           "Program Files\\Windows Defender", "Program Files (x86)\\Windows Defender"), "critical")
+           "Program Files\\Windows Defender", "Program Files (x86)\\Windows Defender",
+           "ProgramData\\Microsoft\\Windows Defender\\Platform\\*"), "critical")
 
 _register(["notepad.exe", "cmd.exe", "taskmgr.exe", "mmc.exe", "control.exe",
            "winver.exe", "regsvr32.exe", "wscript.exe", "cscript.exe", "mshta.exe",
            "wordpad.exe", "write.exe", "cleanmgr.exe", "mobsync.exe", "vssvc.exe",
            "dfrgsvc.exe"], _WIN_DIRS, "tool")
-_register(["regedit.exe"], ("{W}",), "tool")
+_register(["regedit.exe"], ("{W}", "{W}\\SysWOW64"), "tool")
 _register(["powershell.exe"],
           ("{W}\\System32\\WindowsPowerShell\\v1.0", "{W}\\SysWOW64\\WindowsPowerShell\\v1.0"), "tool")
 _register(["pwsh.exe"], ("Program Files\\PowerShell", "Program Files\\PowerShell\\*"), "tool")
@@ -696,8 +699,8 @@ _register(["ntdll.dll", "kernel32.dll", "kernelbase.dll", "user32.dll", "gdi32.d
            "advapi32.dll", "sechost.dll", "rpcss.dll", "ole32.dll", "combase.dll",
            "shell32.dll", "shlwapi.dll", "setupapi.dll", "crypt32.dll", "bcrypt.dll",
            "ncrypt.dll", "powrprof.dll", "profapi.dll", "imm32.dll", "win32u.dll",
-           "msvcrt.dll", "ws2_32.dll", "dnsapi.dll", "iphlpapi.dll", "version.dll",
-           "wininet.dll", "urlmon.dll", "sensapi.dll", "dbghelp.dll", "imagehlp.dll",
+           "ws2_32.dll", "dnsapi.dll", "iphlpapi.dll", "version.dll",
+           "wininet.dll", "urlmon.dll", "sensapi.dll", "imagehlp.dll",
            "psapi.dll", "kernel.appcore.dll", "userenv.dll", "winsta.dll", "umpo.dll",
            "authz.dll", "samsrv.dll", "lsasrv.dll"], _WIN_DIRS, "core-dll")
 _register(["clr.dll"],
@@ -708,8 +711,11 @@ _register(["mscoree.dll"],
            "{W}\\Microsoft.NET\\Framework\\v4.0.30319", "{W}\\Microsoft.NET\\Framework64\\v4.0.30319",
            "{W}\\Microsoft.NET\\Framework\\*", "{W}\\Microsoft.NET\\Framework64\\*"), "core-dll")
 
+# Redistributables are legitimately bundled at older versions inside apps,
+# SDKs and installer caches — including msvcrt/dbghelp, which old apps ship.
 _register(["ucrtbase.dll", "msvcp140.dll", "vcruntime140.dll", "vcruntime140_1.dll",
-           "concrt140.dll", "vccorlib140.dll", "msvcr120.dll", "msvcp120.dll",
+           "concrt140.dll", "vccorlib140.dll", "msvcrt.dll", "dbghelp.dll",
+           "msvcr120.dll", "msvcp120.dll",
            "msvcr110.dll", "msvcp110.dll", "msvcr100.dll", "msvcp100.dll",
            "msvcr90.dll", "msvcp90.dll"], _WIN_DIRS, "redistributable")
 
@@ -717,9 +723,14 @@ _register(["ucrtbase.dll", "msvcp140.dll", "vcruntime140.dll", "vcruntime140_1.d
 # system binaries in odd-looking paths — never flag those by location.
 _LEGIT_STORE_FRAGMENTS = (
     "\\winsxs\\", "\\driverstore\\filerepository\\", "\\windows\\servicing\\",
-    "\\windows\\assembly\\", "\\$windows.~bt\\", "\\microsoft.net\\framework",
-    "\\microsoft.net\\framework64\\", "\\windowsapps\\",
+    "\\windows\\assembly\\", "\\$windows.~bt\\", "\\$sysreset\\",
+    "\\microsoft.net\\framework", "\\microsoft.net\\framework64\\", "\\windowsapps\\",
 )
+# A deceptive double extension only matters on files a user double-clicks to
+# *run* — dotted library names (Ionic.Zip.dll, Windows.Data.Pdf.dll,
+# Microsoft.Ceres...Docx.dll) are how real components are named.
+DECEPTIVE_PROGRAM_EXTS = {".exe", ".scr", ".com", ".pif", ".hta"}
+_DOWNLOAD_LIKE_PARTS = {"downloads", "desktop", "temp", "tmp", "documents", "pictures"}
 _WRITABLE_PARTS = {
     "users", "appdata", "temp", "tmp", "downloads", "desktop", "documents",
     "pictures", "public", "programdata", "perflogs",
@@ -891,6 +902,18 @@ def _is_canonical(parent: Path, exact: list[Path], wild: list[Path],
             if len(segs) == 1 and pparts[-1:] == segs and \
                     parent.absolute().parent == Path(parent.absolute().anchor):
                 return True
+        # Wildcard templates (e.g. …\Windows Defender\Platform\*): the
+        # template's segment sequence appearing anywhere in the parent path
+        # counts, so subfolder-root scans (root=C:\ProgramData) still match.
+        for w in wild:
+            try:
+                segs = [str(p).lower()
+                        for p in w.absolute().relative_to(root_path.absolute()).parts]
+            except ValueError:
+                continue
+            if segs and any(pparts[i:i + len(segs)] == segs
+                            for i in range(len(pparts) - len(segs) + 1)):
+                return True
     return False
 
 
@@ -917,6 +940,35 @@ def _is_writable_location(path: Path, root_path: Path) -> tuple[bool, str]:
     if drive_root and len(rel_parts) <= 1:
         return True, "top level of the drive"
     return False, "non-system folder"
+
+
+def _is_download_like(path: Path, root_path: Path) -> bool:
+    """Dropped-by-a-user locations (Downloads, Desktop, Temp, …) as opposed
+    to app/installer locations (Program Files, ProgramData, AppData apps)."""
+    try:
+        rel_parts = [str(p).lower()
+                     for p in path.absolute().relative_to(root_path.absolute()).parts]
+    except ValueError:
+        rel_parts = [str(p).lower() for p in path.absolute().parts[1:]]
+    if any(p in _DOWNLOAD_LIKE_PARTS for p in rel_parts):
+        return True
+    return len(root_path.absolute().parts) <= 1 and len(rel_parts) <= 1
+
+
+def _is_genuine_bundled_copy(finding: ThreatFinding, download_like: bool) -> bool:
+    """A DLL-kind finding that is verifiably a genuine Microsoft component
+    (valid Microsoft Authenticode signature + Microsoft version metadata)
+    sitting in an app/installer location — i.e. a redistributed copy an
+    app shipped, not an impostor. Critical-process names never qualify."""
+    kind = _SYSTEM_KIND.get(finding.name.lower())
+    if finding.name.lower().startswith(("api-ms-win-", "ext-ms-win-")):
+        kind = "redistributable"
+    if kind not in ("redistributable", "core-dll") or download_like:
+        return False
+    signer = finding.signer or ""
+    if not signer.startswith("Valid") or "microsoft" not in signer.lower():
+        return False
+    return "microsoft" in finding.metadata.get("company", "").lower()
 
 
 def _is_reparse(path: Path) -> bool:
@@ -1167,9 +1219,10 @@ def scan_system_drive(root: str | Path, *, verify_signatures: bool = True,
                           "Filename contains invisible Unicode direction-control characters "
                           "(right-to-left override spoofing)")
 
-        # Genuine OS components have dotted names too (Windows.Data.Pdf.dll);
-        # only cry double-extension outside genuine system directories.
-        if suffix in EXECUTABLE_EXTS and name.count(".") >= 2 \
+        # Only for runnable programs (invoice.pdf.exe): dotted *library* names
+        # (Ionic.Zip.dll, Windows.Data.Pdf.dll, Microsoft.Ceres...Docx.dll)
+        # are how genuine components are named, and cry wolf otherwise.
+        if suffix in DECEPTIVE_PROGRAM_EXTS and name.count(".") >= 2 \
                 and not (_in_system_dir(f.path.parent, root_path) and not writable):
             inner = "." + lower.rsplit(".", 2)[1]
             if inner in DECEPTIVE_INNER_EXTS:
@@ -1199,7 +1252,16 @@ def scan_system_drive(root: str | Path, *, verify_signatures: bool = True,
             normalized = _normalized_stem(stem)
             best_name, best_dist, best_confusable = None, 99, False
             for canon in SYSTEM_BINARIES:
-                canon_stem = canon.rsplit(".", 1)[0]
+                canon_stem, canon_ext = canon.rsplit(".", 1)
+                # Compare like with like: a .dll is not typosquatting an .exe
+                # (comhost.dll ≠ conhost.exe), and 3-letter system stems
+                # (lsm, dwm, cmd) collide with ordinary tool names (ls, cmp).
+                if len(canon_stem) < 4:
+                    continue
+                if "." + canon_ext != suffix and not (
+                        suffix in DECEPTIVE_PROGRAM_EXTS
+                        and "." + canon_ext in DECEPTIVE_PROGRAM_EXTS):
+                    continue
                 if normalized == canon_stem:
                     if canon_stem != stem:
                         best_name, best_dist, best_confusable = canon, 0, True
@@ -1278,9 +1340,17 @@ def scan_system_drive(root: str | Path, *, verify_signatures: bool = True,
             elif canon_hashes:
                 canon_path = next(iter(canon_hashes.values()))
                 finding.comparison = f"Content DIFFERS from the canonical {canon_path}"
-                finding.escalate(
-                    f"different content from the legitimate '{name_lower}' — impostor binary, "
-                    "not a copy of the real system file")
+                if _SYSTEM_KIND.get(name_lower) == "redistributable" or \
+                        name_lower.startswith(("api-ms-win-", "ext-ms-win-")):
+                    # Older redistributed runtime versions differ from the
+                    # current OS copy by design — note it, don't escalate.
+                    finding.add(finding.severity,
+                                f"different version/content from the current OS '{name_lower}' "
+                                "— normal for redistributed runtime copies")
+                else:
+                    finding.escalate(
+                        f"different content from the legitimate '{name_lower}' — impostor binary, "
+                        "not a copy of the real system file")
             else:
                 finding.comparison = "No canonical copy found on this drive to compare against"
 
@@ -1306,7 +1376,9 @@ def scan_system_drive(root: str | Path, *, verify_signatures: bool = True,
     # --- Authenticode signatures for flagged files (+ canonical criticals,
     #     whose signature failing means the real system binary was replaced).
     if verify_signatures and (findings or canonical_by_name):
-        sig_targets: list[Path] = [findings[k].path for k in findings]
+        # Check the worst findings first if there are too many to check all.
+        sig_targets: list[Path] = [f.path for f in sorted(
+            findings.values(), key=lambda x: -SEVERITY_RANK.get(x.severity, 0))]
         canonical_targets: set[str] = set()
         for canon_name in CRITICAL_PROCESSES:
             c_exact, _, _ = _canonical_templates(canon_name, root_path)
@@ -1316,9 +1388,9 @@ def scan_system_drive(root: str | Path, *, verify_signatures: bool = True,
                     canonical_targets.add(_key(candidate))
                     if _key(candidate) not in {_key(p) for p in sig_targets}:
                         sig_targets.append(candidate)
-        capped = sig_targets[:600]
-        if len(sig_targets) > 600:
-            add_error(f"Signature check capped at 600 files ({len(sig_targets) - 600} not checked)")
+        capped = sig_targets[:2500]
+        if len(sig_targets) > 2500:
+            add_error(f"Signature check capped at 2500 files ({len(sig_targets) - 2500} not checked)")
         sigs = check_signatures([str(p) for p in capped])
         result.signatures_checked = bool(sigs)
         for path_str, (status, signer) in sigs.items():
@@ -1424,6 +1496,14 @@ def scan_system_drive(root: str | Path, *, verify_signatures: bool = True,
                 finding.add(finding.severity,
                             f"CompanyName is missing, while the genuine file's is "
                             f"'{canon_company}'")
+
+        if _is_genuine_bundled_copy(finding, _is_download_like(finding.path, root_path)):
+            finding.severity = "Low"
+            reason = ("genuine Microsoft redistributable/bundled copy (valid Microsoft "
+                      "signature + Microsoft version metadata) in a non-system location "
+                      "— likely shipped by an app/installer, not an impostor")
+            if reason not in finding.reasons:
+                finding.reasons.append(reason)
 
     result.findings = sorted(findings.values(),
                              key=lambda x: (-SEVERITY_RANK.get(x.severity, 0), str(x.path)))

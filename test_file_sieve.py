@@ -370,6 +370,77 @@ class TestSystemThreats(SieveCase):
         txt = self.write("plain.txt", b"hello")
         self.assertEqual(fs.get_file_metadata(txt), {})
 
+    def test_defender_programdata_platform_is_canonical(self):
+        # Modern Defender stores versioned platform copies under ProgramData.
+        plat = self.write("ProgramData/Microsoft/Windows Defender/Platform/4.18/MsMpEng.exe", b"DEFENDER")
+        plat2 = self.write("ProgramData/Microsoft/Windows Defender/Platform/4.18/X86/MpCmdRun.exe", b"DEFENDER2")
+        r = fs.scan_system_drive(self.root, verify_signatures=False)
+        by = self.names(r)
+        self.assertNotIn(str(plat), by)
+        self.assertNotIn(str(plat2), by)
+
+    def test_defender_platform_canonical_from_programdata_root(self):
+        # Scanning rooted at the ProgramData folder itself (not the drive
+        # root) must still recognise Defender platform copies as canonical.
+        plat = self.write("ProgramData/Microsoft/Windows Defender/Platform/4.18/MsMpEng.exe", b"DEFENDER")
+        r = fs.scan_system_drive(self.root / "ProgramData", verify_signatures=False)
+        by = self.names(r)
+        self.assertNotIn(str(plat), by)
+
+    def test_syswow64_explorer_and_regedit_are_canonical(self):
+        wow_exp = self.write("Windows/SysWOW64/explorer.exe", b"WOW64-EXPLORER-STUB")
+        wow_reg = self.write("Windows/SysWOW64/regedit.exe", b"WOW64-REGEDIT-STUB")
+        r = fs.scan_system_drive(self.root, verify_signatures=False)
+        by = self.names(r)
+        self.assertNotIn(str(wow_exp), by)
+        self.assertNotIn(str(wow_reg), by)
+
+    def test_dotted_dll_names_are_not_double_extensions(self):
+        lib = self.write("Program Files/App/Ionic.Zip.dll", b"ZIPLIB")
+        doclib = self.write("Windows/WinSxS/pkg/Microsoft.Ceres.Docx.dll", b"DOCXLIB")
+        r = fs.scan_system_drive(self.root, verify_signatures=False)
+        by = self.names(r)
+        self.assertNotIn(str(lib), by)
+        self.assertNotIn(str(doclib), by)
+
+    def test_short_and_cross_suffix_typosquats_ignored(self):
+        # ls.exe (GNU ls) vs lsm.exe, cmp.exe vs cmd.exe (3-letter stems),
+        # comhost.dll vs conhost.exe (cross-suffix) — ordinary legit tools.
+        for name in ("ls.exe", "cmp.exe", "comhost.dll"):
+            self.write(f"Users/bob/Downloads/{name}", b"TOOL")
+        self.write("Program Files/Git/usr/bin/ls.exe", b"GNU-LS")
+        r = fs.scan_system_drive(self.root, verify_signatures=False)
+        by = self.names(r)
+        for name in ("ls.exe", "cmp.exe", "comhost.dll"):
+            self.assertFalse(any(k.endswith(name) for k in by), name)
+
+    def test_redistributable_hash_differ_does_not_escalate(self):
+        self.write("Windows/System32/vcruntime140.dll", b"REAL-VC-RUNTIME")
+        stray = self.write("Users/bob/Downloads/vcruntime140.dll", b"OLDER-VC")
+        bundled_dbg = self.write("Program Files/SomeApp/dbghelp.dll", b"OLD-DBGHELP")
+        r = fs.scan_system_drive(self.root, verify_signatures=False)
+        by = self.names(r)
+        self.assertIn(str(stray), by)
+        self.assertEqual(by[str(stray)].severity, "Medium")  # not escalated to High/Critical
+        self.assertNotIn(str(bundled_dbg), by)  # dbghelp is redistributed inside apps
+
+    def test_genuine_bundled_copy_predicate(self):
+        f = fs.ThreatFinding(path=Path("C:/ProgramData/Vendor/Setup/vcruntime140.dll"),
+                             name="vcruntime140.dll", severity="Medium",
+                             signer="Valid — CN=Microsoft Corporation, O=Microsoft Corporation",
+                             metadata={"company": "Microsoft Corporation"})
+        self.assertTrue(fs._is_genuine_bundled_copy(f, download_like=False))
+        self.assertFalse(fs._is_genuine_bundled_copy(f, download_like=True))
+        unsigned = fs.ThreatFinding(path=f.path, name="vcruntime140.dll",
+                                    signer="NotSigned", metadata={"company": "Microsoft Corporation"})
+        self.assertFalse(fs._is_genuine_bundled_copy(unsigned, download_like=False))
+        crit = fs.ThreatFinding(path=Path("C:/Users/bob/Downloads/svchost.exe"), name="svchost.exe",
+                                signer="Valid — CN=Microsoft Corporation",
+                                metadata={"company": "Microsoft Corporation"})
+        self.assertFalse(fs._is_genuine_bundled_copy(crit, download_like=False))
+        f.metadata = {}
+        self.assertFalse(fs._is_genuine_bundled_copy(f, download_like=False))
+
     def test_check_signatures_unavailable_is_safe(self):
         # On non-Windows / without PowerShell this must return {} gracefully.
         result = fs.check_signatures([str(self.real_svchost)])
